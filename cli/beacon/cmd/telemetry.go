@@ -22,6 +22,9 @@ var (
 // about to run. Scheduled jobs run through here too, so the events they send work there, but no
 // command sends an event just for having run.
 func startTelemetry(cmd *cobra.Command, _ []string) {
+	// A Windows scheduled task's environment arrives through --job-env; it has to be in place
+	// before telemetry reads its opt-out variables.
+	applyScheduledJobEnv(cmd)
 	if !telemetryApplies(cmd) {
 		return
 	}
@@ -91,14 +94,15 @@ var telemetryShowsNotice = func(cmd *cobra.Command) bool {
 var telemetryStderrIsTerminal = func() bool { return isTerminal(os.Stderr) }
 
 // telemetryApplies keeps telemetry out of the commands that are not a person running Beacon:
-// shell completion, which runs on every Tab, and the entry points installed git hooks call on every
-// commit, which stay off the network like the runtime hooks.
+// shell completion, which runs on every Tab, the status bar command an agent runs on every update,
+// and the entry points installed git hooks call on every commit and the SessionStart hook on every
+// session, which stay off the network like the runtime hooks.
 func telemetryApplies(cmd *cobra.Command) bool {
 	if strings.HasPrefix(cmd.Name(), "__") || cmd.Name() == "completion" {
 		return false
 	}
 	for c := cmd; c != nil; c = c.Parent() {
-		if c == gitHookCmd {
+		if c == gitHookCmd || c == statuslineCmd || c == memoryInjectRenderCmd {
 			return false
 		}
 	}

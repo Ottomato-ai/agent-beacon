@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/detect"
-	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/schema"
 	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
 	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/threatrules"
 )
@@ -33,13 +32,16 @@ type DetectionsResponse struct {
 	Count int             `json:"count"`
 	// Skipped lists rule files left out because they need a newer Beacon.
 	Skipped []string `json:"skipped,omitempty"`
+	// Invalid lists the store's rule files left out because they do not load: a newer Beacon
+	// would not load them either; they need fixing or removing.
+	Invalid []string `json:"invalid,omitempty"`
 }
 
 // BuildDetections lists the active rule set (the store plus every embedded baseline
 // rule it does not replace by id — the same set `beacon scan` would run) as detection
 // views.
 func BuildDetections(userMode bool, rulesDir string) (DetectionsResponse, error) {
-	loaded, skipped, err := detect.LoadActiveSkipping(userMode, strings.TrimSpace(rulesDir))
+	loaded, skipped, invalid, err := detect.LoadActiveSkipping(userMode, strings.TrimSpace(rulesDir))
 	if err != nil {
 		return DetectionsResponse{}, err
 	}
@@ -64,17 +66,22 @@ func BuildDetections(userMode bool, rulesDir string) (DetectionsResponse, error)
 			Taxonomy:    r.Taxonomy,
 		})
 	}
-	return DetectionsResponse{Rules: rules, Count: len(rules), Skipped: detect.SkippedStrings(skipped)}, nil
+	return DetectionsResponse{Rules: rules, Count: len(rules), Skipped: detect.SkippedStrings(skipped), Invalid: detect.InvalidStrings(invalid)}, nil
 }
 
 // FindingsResponse is the /api/findings payload: the hits from running the
 // active rules over the runtime log, plus how many events were scanned.
 type FindingsResponse struct {
 	Findings []threatrules.Finding `json:"findings"`
-	Scanned  int                   `json:"scanned"`
-	Count    int                   `json:"count"`
+	// Scanned is how many events the rules judged, each every capture path's report of one phase
+	// merged (detect.ScanReport.Scanned), and Reports how many reports those were.
+	Scanned int `json:"scanned"`
+	Reports int `json:"reports"`
+	Count   int `json:"count"`
 	// Skipped lists rule files left out because they need a newer Beacon.
 	Skipped []string `json:"skipped,omitempty"`
+	// Invalid lists the store's rule files left out because they do not load.
+	Invalid []string `json:"invalid,omitempty"`
 	// Failed lists the rules the scan could not evaluate on some events (most often a command
 	// line that took a rule past its cost limit). Their verdict on those events is unknown;
 	// everything else was scanned.
@@ -122,18 +129,33 @@ func RunScan(userMode bool, logPath, rulesDir, session, minSeverity string) (Fin
 	for _, f := range report.Failed {
 		failed = append(failed, FailedRuleView{RuleID: f.RuleID, Events: f.Events, FirstEventID: f.First.EventID, FirstSessionID: f.First.SessionID, Error: f.First.Err.Error()})
 	}
-	return FindingsResponse{Findings: findings, Scanned: report.Scanned, Count: len(findings), Skipped: detect.SkippedStrings(report.Skipped), Failed: failed}, nil
+	return FindingsResponse{Findings: findings, Scanned: report.Scanned, Reports: report.Reports, Count: len(findings), Skipped: detect.SkippedStrings(report.Skipped), Invalid: detect.InvalidStrings(report.Invalid), Failed: failed}, nil
 }
 
-// ReadScanEvents reads the events a scan of the runtime log judges: every event in the log and
-// its rotated archives, in append order, or, when session is set, those of the sessions whose ID
-// contains it (case-insensitive).
+// ReadScanEvents reads the reports a scan of the runtime log judges (detect.Scan): every line in
+// the log and its rotated archives, every capture path's, in append order, or, when session is
+// set, those of the sessions whose ID contains it (case-insensitive).
 func ReadScanEvents(logPath, session string) ([]asymptoteobserve.Event, error) {
+	return readScanEvents(logPath, session, false)
+}
+
+// ReadScanEventsWithFallbackIDs is ReadScanEvents with the same line-record fallback IDs that
+// lensFindings uses. It is for consumers whose evidence must cite an event even when an older
+// writer left event.id empty; the runtime log itself is not changed.
+func ReadScanEventsWithFallbackIDs(logPath, session string) ([]asymptoteobserve.Event, error) {
+	return readScanEvents(logPath, session, true)
+}
+
+func readScanEvents(logPath, session string, fallbackIDs bool) ([]asymptoteobserve.Event, error) {
 	query := strings.ToLower(strings.TrimSpace(session))
 	var events []asymptoteobserve.Event
-	err := StreamEvents(logPath, func(e schema.Event) error {
+	_, err := scanRecords(logPath, func(record EventRecord) error {
+		e := record.Event
 		if query != "" && (e.Session == nil || !strings.Contains(strings.ToLower(e.Session.ID), query)) {
 			return nil
+		}
+		if fallbackIDs && e.Event.ID == "" {
+			e.Event.ID = record.ID
 		}
 		events = append(events, e)
 		return nil

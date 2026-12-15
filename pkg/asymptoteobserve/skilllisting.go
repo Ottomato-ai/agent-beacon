@@ -30,9 +30,10 @@ type SkillListingEntry struct {
 	Text string
 }
 
-// ParseSkillListing splits a rendered skill index into entries. Both runtimes Beacon reads one from,
-// Claude Code's skill_listing attachment and Oh My Pi's <skills> block, render a skill as a line
-// "- <name>: <description>", and a description can run onto the lines after it.
+// ParseSkillListing splits a rendered skill index into entries. The runtimes Beacon reads one from,
+// Claude Code's skill_listing attachment, Codex's <skills_instructions> block and Oh My Pi's <skills>
+// block, render a skill as a line "- <name>: <description>", and a description can run onto the
+// lines after it.
 //
 // names, when the runtime reports them, are the skills the listing holds, and only a line naming one
 // of them starts an entry, so a description cannot forge another skill's entry with a line that
@@ -47,6 +48,7 @@ func ParseSkillListing(source, text string, names []string) SkillListing {
 			remaining[name] = true
 		}
 	}
+	named := len(remaining) > 0
 	var name string
 	var lines []string
 	flush := func() {
@@ -57,7 +59,7 @@ func ParseSkillListing(source, text string, names []string) SkillListing {
 	}
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimRight(line, "\r")
-		if next, ok := skillEntryName(line, len(names) > 0, remaining); ok {
+		if next, ok := skillEntryName(line, named, remaining); ok {
 			flush()
 			name = next
 			delete(remaining, next)
@@ -135,7 +137,7 @@ func (l SkillListing) SystemContext() *SystemContextInfo {
 // the limit the writer applies to each string it stores, and Truncated says whether any one entry
 // is longer than that, because each entry is stored as its own string.
 func (l SkillListing) Content(storeLimit int) *ContentInfo {
-	info := RetainedContent(l.Text(), 0)
+	info := retainedContent(l.Text(), 0)
 	if info == nil {
 		return nil
 	}

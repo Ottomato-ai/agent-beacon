@@ -46,6 +46,13 @@ func ConnectPendingPath(userMode bool) string {
 	return filepath.Join(Dir(userMode), ConnectPendingFileName)
 }
 
+// readFile and statFile are the seams tests use to make this account unable to read the files in the
+// system install's directory, which they cannot do by permissions when they run as root.
+var (
+	readFile = os.ReadFile
+	statFile = os.Stat
+)
+
 // ConnectIncomplete reports whether a connect got as far as the key exchange and then failed
 // before finishing. On a re-connect the server has already rotated the device key by then, so
 // the forwarder still running with the previous key cannot upload until connect is run again.
@@ -142,6 +149,9 @@ type Enrollment struct {
 	VectorBin        string    `json:"vector_bin,omitempty"`
 	VectorVersion    string    `json:"vector_version,omitempty"`
 	PrivacyMode      string    `json:"privacy_mode,omitempty"`
+	// MetadataHash is what Metadata-only forwarding writes for digests, sizes and event ids
+	// (asymptoteobserve.MetadataHashPlain, Keyed or Omit). Empty predates the setting: plain.
+	MetadataHash string `json:"metadata_hash,omitempty"`
 }
 
 // ErrNotEnrolled is returned when no enrollment record exists.
@@ -149,7 +159,7 @@ var ErrNotEnrolled = errors.New("this endpoint is not connected to Asymptote man
 
 // LoadEnrollment reads the enrollment record.
 func LoadEnrollment(userMode bool) (*Enrollment, error) {
-	data, err := os.ReadFile(EnrollmentPath(userMode))
+	data, err := readFile(EnrollmentPath(userMode))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotEnrolled
@@ -214,14 +224,16 @@ func ReadDeviceKey(userMode bool) (string, error) {
 }
 
 // RemoveState deletes the managed-ingest directory. With keepCredentials the enrollment record
-// and secrets file stay so a later connect can rotate in place without a new approval.
+// and secrets file stay so a later connect can rotate in place without a new approval. Without it
+// the metadata hash key goes too: it lives as long as the install id, which goes with the
+// directory, and the next connect is a new device with a new key.
 func RemoveState(userMode bool, keepCredentials bool) error {
 	dir := Dir(userMode)
 	if !keepCredentials {
 		if err := os.RemoveAll(dir); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		return nil
+		return removeMetadataHashKey(userMode)
 	}
 	// The forwarder is gone, so a pending connect has nothing left running on a dead key.
 	for _, path := range []string{VectorConfigPath(userMode), DataDir(userMode), ConnectPendingPath(userMode)} {

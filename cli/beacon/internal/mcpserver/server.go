@@ -1,7 +1,8 @@
 // Package mcpserver implements the small local MCP server surface Beacon needs
-// for activity querying, approved memory, and Beacon Intel checks (intel_tools.go).
-// It intentionally supports the server methods exercised by current desktop
-// clients and tests: initialize, ping, tools/list, tools/call, and notifications
+// for activity querying, approved memory, Beacon Intel checks (intel_tools.go),
+// and prompts built from activity (prompts.go). It intentionally supports the
+// server methods exercised by current desktop clients and tests: initialize,
+// ping, tools/list, tools/call, prompts/list, prompts/get, and notifications
 // without responses.
 package mcpserver
 
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/activity"
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/dashboard"
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/inventory"
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/learning"
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/version"
@@ -37,6 +39,9 @@ type Server struct {
 	logPath string
 	tools   map[string]Tool
 	order   []string
+	// prompts and promptOrder are the prompts the server offers (prompts.go).
+	prompts     map[string]Prompt
+	promptOrder []string
 	// newIntel and inventory replace the Beacon Intel client and the inventory scan in tests.
 	newIntel  func() (*intelapi.Client, error)
 	inventory func(includeProject bool) inventory.Result
@@ -90,13 +95,19 @@ type textContent struct {
 	Text string `json:"text"`
 }
 
+// IDs leads the memory results so that the IDs of everything returned survive the runtime log's
+// cut of a tool result to its first DefaultStringLimit bytes: summaries carry bodies of up to 1,200
+// characters, so the later summaries' own IDs fall past the cut, and `beacon memory show` counts a
+// retrieval only from an ID it finds in the recorded result (learning.CountMemoryRetrievals).
 type memorySearchResult struct {
+	IDs      []string        `json:"ids"`
 	Memories []memorySummary `json:"memories"`
 	Returned int             `json:"returned"`
 	Limit    int             `json:"limit"`
 }
 
 type memoryContextResult struct {
+	IDs      []string        `json:"ids"`
 	Context  []memorySummary `json:"context"`
 	Returned int             `json:"returned"`
 	Limit    int             `json:"limit"`
@@ -117,6 +128,7 @@ func New(opts Options) *Server {
 		tools:   map[string]Tool{},
 	}
 	server.registerTools()
+	server.registerPrompts()
 	return server
 }
 
@@ -226,7 +238,8 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (interface{},
 		return map[string]interface{}{
 			"protocolVersion": "2024-11-05",
 			"capabilities": map[string]interface{}{
-				"tools": map[string]interface{}{},
+				"tools":   map[string]interface{}{},
+				"prompts": map[string]interface{}{},
 			},
 			"serverInfo": map[string]string{
 				"name":    "beacon",
@@ -245,6 +258,16 @@ func (s *Server) dispatch(ctx context.Context, request rpcRequest) (interface{},
 			}
 		}
 		return s.callTool(ctx, params)
+	case "prompts/list":
+		return map[string]interface{}{"prompts": s.listPrompts()}, nil
+	case "prompts/get":
+		var params getPromptParams
+		if len(request.Params) > 0 {
+			if err := json.Unmarshal(request.Params, &params); err != nil {
+				return nil, fmt.Errorf("invalid prompt params: %w", err)
+			}
+		}
+		return s.getPrompt(ctx, params)
 	default:
 		return nil, fmt.Errorf("%w: %q", errMethodNotFound, request.Method)
 	}
@@ -308,9 +331,9 @@ func (s *Server) registerTools() {
 	})
 	s.register(Tool{
 		Name:        "get_activity_event",
-		Description: "Fetch one compact Beacon activity log entry by ID returned from search_activity.",
+		Description: "Fetch one Beacon activity entry by an id search_activity returned, or by event.id: the entry merged from every capture path's report of it, and those reports.",
 		InputSchema: objectSchema(map[string]interface{}{
-			"id": map[string]interface{}{"type": "string", "description": "Event ID, such as line-12 or archive-1-line-4."},
+			"id": map[string]interface{}{"type": "string", "description": "An entry's id, such as line-12 or archive-1-line-4, the id of another capture path's report of it, or an event_id."},
 		}, []string{"id"}),
 		handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 			id, _ := args["id"].(string)
@@ -349,25 +372,39 @@ func (s *Server) registerTools() {
 			if len(memories) > limit {
 				memories = memories[:limit]
 			}
-			return memorySearchResult{Memories: memorySummaries(memories), Returned: len(memories), Limit: limit}, nil
+			return memorySearchResult{IDs: memoryIDs(memories), Memories: memorySummaries(memories), Returned: len(memories), Limit: limit}, nil
 		},
 	})
 	s.register(Tool{
 		Name:        "get_memory",
 		Description: "Fetch one approved Beacon memory item by ID.",
 		InputSchema: objectSchema(map[string]interface{}{
-			"id": map[string]interface{}{"type": "string", "description": "Approved memory ID."},
+			"id":         map[string]interface{}{"type": "string", "description": "Approved memory ID."},
+			"project":    map[string]interface{}{"type": "string", "description": "Project path for memory scoping."},
+			"project_id": map[string]interface{}{"type": "string", "description": "Resolved Beacon project ID for memory scoping."},
 		}, []string{"id"}),
 		handler: func(ctx context.Context, args map[string]interface{}) (interface{}, error) {
 			id := stringArg(args, "id")
 			if id == "" {
 				return nil, errors.New("id is required")
 			}
-			memory, ok, err := s.memoryStore().GetMemory(id)
+			query, err := s.parseMemoryQuery(args)
 			if err != nil {
 				return nil, err
 			}
-			if !ok || memory.SupersededBy != "" {
+			store := s.memoryStore()
+			projectID := query.ProjectID
+			if projectID == "" {
+				// A path alone is resolved the way search_memory resolves it (Store.scopeQuery).
+				if projectID, err = store.ProjectIDForPath(query.ProjectPath); err != nil {
+					return nil, err
+				}
+			}
+			memory, ok, err := store.GetMemory(id)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || memory.SupersededBy != "" || memory.RetiredAt != "" || projectID == "" || memory.Project.ID != projectID {
 				return nil, fmt.Errorf("memory not found: %s", id)
 			}
 			return memory, nil
@@ -392,7 +429,7 @@ func (s *Server) registerTools() {
 			if len(memories) > query.Limit {
 				memories = memories[:query.Limit]
 			}
-			return memoryContextResult{Context: memorySummaries(memories), Returned: len(memories), Limit: query.Limit}, nil
+			return memoryContextResult{IDs: memoryIDs(memories), Context: memorySummaries(memories), Returned: len(memories), Limit: query.Limit}, nil
 		},
 	})
 	s.registerIntelTools()
@@ -410,7 +447,8 @@ func (s *Server) parseMemoryQuery(args map[string]interface{}) (learning.Query, 
 	query := learning.Query{
 		ProjectID:   stringArg(args, "project_id"),
 		ProjectPath: stringArg(args, "project"),
-		Q:           firstNonEmpty(stringArg(args, "q"), stringArg(args, "task")),
+		Q:           asymptoteobserve.FirstNonEmpty(stringArg(args, "q"), stringArg(args, "task")),
+		Match:       stringArg(args, "match"),
 		Kind:        stringArg(args, "kind"),
 		Limit:       normalizeMemoryLimit(limit),
 	}
@@ -427,12 +465,21 @@ func (s *Server) parseMemoryQuery(args map[string]interface{}) (learning.Query, 
 func memoryQuerySchema(description string) map[string]interface{} {
 	return objectSchema(map[string]interface{}{
 		"limit":      map[string]interface{}{"type": "integer", "description": "Maximum number of memories to return."},
-		"q":          map[string]interface{}{"type": "string", "description": "Free-text query across approved memory."},
-		"task":       map[string]interface{}{"type": "string", "description": "Current task text used to select relevant memory."},
-		"kind":       map[string]interface{}{"type": "string", "description": "Memory kind, such as workflow, correction, debugging_pattern, gotcha, or convention."},
+		"q":          map[string]interface{}{"type": "string", "description": "Any-term free-text query, ranked by relevance across approved memory."},
+		"task":       map[string]interface{}{"type": "string", "description": "Current task text used to rank relevant memory."},
+		"kind":       map[string]interface{}{"type": "string", "description": "Memory kind: one of " + strings.Join(learning.MemoryKinds, ", ") + "."},
+		"match":      map[string]interface{}{"type": "string", "enum": []string{learning.MatchAny, learning.MatchAll}, "description": "Text matching mode: any ranks prefix-term matches; all requires every legacy substring."},
 		"project":    map[string]interface{}{"type": "string", "description": "Project path for memory scoping."},
 		"project_id": map[string]interface{}{"type": "string", "description": "Resolved Beacon project ID for memory scoping."},
 	}, nil, description)
+}
+
+func memoryIDs(memories []asymptoteobserve.LearningMemoryV1) []string {
+	out := make([]string, 0, len(memories))
+	for _, memory := range memories {
+		out = append(out, memory.ID)
+	}
+	return out
 }
 
 func memorySummaries(memories []asymptoteobserve.LearningMemoryV1) []memorySummary {
@@ -467,21 +514,9 @@ func parseQuery(logPath string, args map[string]interface{}) (activity.Query, er
 	}
 	query.Limit = intArg(args, "limit")
 	query.Q = stringArg(args, "q")
-	query.Harness = stringArg(args, "harness")
-	query.Model = stringArg(args, "model")
-	query.Action = stringArg(args, "action")
-	query.Severity = stringArg(args, "severity")
-	query.Category = stringArg(args, "category")
-	query.Repository = stringArg(args, "repository")
-	query.Session = stringArg(args, "session")
-	query.File = stringArg(args, "file")
-	query.Command = stringArg(args, "command")
-	query.MCP = stringArg(args, "mcp")
-	query.Approval = stringArg(args, "approval")
-	query.Decision = stringArg(args, "decision")
-	query.Policy = stringArg(args, "policy")
-	query.Review = stringArg(args, "review")
-	query.WazuhLevel = stringArg(args, "wazuh_level")
+	for _, filter := range dashboard.EventFilters() {
+		filter.Set(&query.EventQuery, stringArg(args, filter.Name))
+	}
 	var err error
 	if query.Since, err = timeArg(args, "since"); err != nil {
 		return activity.Query{}, err
@@ -493,27 +528,16 @@ func parseQuery(logPath string, args map[string]interface{}) (activity.Query, er
 }
 
 func querySchema(description string) map[string]interface{} {
-	return objectSchema(map[string]interface{}{
-		"limit":       map[string]interface{}{"type": "integer", "description": "Maximum number of events to return."},
-		"since":       map[string]interface{}{"type": "string", "description": "RFC3339 lower time bound, inclusive."},
-		"until":       map[string]interface{}{"type": "string", "description": "RFC3339 upper time bound, inclusive."},
-		"q":           map[string]interface{}{"type": "string", "description": "Free-text query across structured event fields."},
-		"harness":     map[string]interface{}{"type": "string", "description": "Agent harness name, such as claude, cursor, or codex."},
-		"model":       map[string]interface{}{"type": "string", "description": "Model name substring."},
-		"action":      map[string]interface{}{"type": "string", "description": "Beacon event action."},
-		"severity":    map[string]interface{}{"type": "string", "description": "Beacon severity."},
-		"category":    map[string]interface{}{"type": "string", "description": "Event category such as prompt, tool, command, file, mcp, or approval."},
-		"repository":  map[string]interface{}{"type": "string", "description": "Repository substring."},
-		"session":     map[string]interface{}{"type": "string", "description": "Session ID substring."},
-		"file":        map[string]interface{}{"type": "string", "description": "File path substring."},
-		"command":     map[string]interface{}{"type": "string", "description": "Command or tool command substring."},
-		"mcp":         map[string]interface{}{"type": "string", "description": "MCP server or tool substring."},
-		"approval":    map[string]interface{}{"type": "string", "description": "Approval decision or reason substring."},
-		"decision":    map[string]interface{}{"type": "string", "description": "Approval or policy decision substring."},
-		"policy":      map[string]interface{}{"type": "string", "description": "Policy ID, name, decision, or reason substring."},
-		"review":      map[string]interface{}{"type": "string", "description": "Set true to return events needing review."},
-		"wazuh_level": map[string]interface{}{"type": "string", "description": "Wazuh-compatible severity level."},
-	}, nil, description)
+	properties := map[string]interface{}{
+		"limit": map[string]interface{}{"type": "integer", "description": "Maximum number of events to return."},
+		"since": map[string]interface{}{"type": "string", "description": "RFC3339 lower time bound, inclusive."},
+		"until": map[string]interface{}{"type": "string", "description": "RFC3339 upper time bound, inclusive."},
+		"q":     map[string]interface{}{"type": "string", "description": "Free-text query across structured event fields."},
+	}
+	for _, filter := range dashboard.EventFilters() {
+		properties[filter.Name] = map[string]interface{}{"type": "string", "description": filter.Description}
+	}
+	return objectSchema(properties, nil, description)
 }
 
 func objectSchema(properties map[string]interface{}, required []string, descriptions ...string) map[string]interface{} {
@@ -541,15 +565,6 @@ func errorResponse(id json.RawMessage, code int, message string) rpcResponse {
 func stringArg(args map[string]interface{}, key string) string {
 	value, _ := args[key].(string)
 	return strings.TrimSpace(value)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }
 
 func intArg(args map[string]interface{}, key string) int {

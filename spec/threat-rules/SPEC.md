@@ -1,4 +1,4 @@
-# Threat Rules — Specification (v2.0)
+# Threat Rules — Specification (v2.3)
 
 An open detection-rule format for AI-agent security threats, native to the Beacon
 endpoint event schema. A rule is a YAML document whose match conditions are
@@ -9,7 +9,7 @@ This is the "Sigma for agent telemetry" layer: the rule format and corpus are op
 evaluation engine that consumes them may be separate (and closed). Any engine that
 produces the same `verdict` for a rule's fixtures conforms to this spec.
 
-- Spec version: `threat-rules/v2.0` (see `VERSION` and [Versioning](#versioning)).
+- Spec version: `threat-rules/v2.3` (see `VERSION` and [Versioning](#versioning)).
 - Canonical event schema: the Beacon endpoint event
   (`pkg/asymptoteobserve` `Event`, `schema_version: "1.0"`).
 - Machine-readable structural schemas (JSON Schema, draft 2020-12): `schema.json` for a
@@ -81,7 +81,7 @@ Exactly one of `match` or `correlation` must be present. Required:
 | Field | Required | Type / values | Meaning |
 |---|---|---|---|
 | `id` | yes | string `^[a-z0-9][a-z0-9-]*$` | Stable unique identity. Unique across the pack. Flows to `policy.id` on a finding. |
-| `spec` | no | `threat-rules/v<major>[.<minor>]` (default `threat-rules/v1`) | Minimum spec version the rule needs. Required when the rule uses a feature added after v1: v1.1 or later for `correlation.order`, v1.2 or later for `e.command.parsed_commands`, v2.0 or later for its `args`, `cwd`, `file_reads`, `file_writes`, `script_sends`, `socket_redirects`, `runs_read`, `span`, `earlier_stages` and `later_stages`, for `e.command.parsed_incomplete`, and for a call to a [predicate](#predicates). See [Versioning](#versioning). |
+| `spec` | no | `threat-rules/v<major>[.<minor>]` (default `threat-rules/v1`) | Minimum spec version the rule needs. Required when the rule uses a feature added after v1: v1.1 or later for `correlation.order`, v1.2 or later for `e.command.parsed_commands`, v2.0 or later for its `args`, `cwd`, `file_reads`, `file_writes`, `script_sends`, `socket_redirects`, `runs_read`, `span`, `earlier_stages` and `later_stages`, for `e.command.parsed_incomplete`, and for a call to a [predicate](#predicates), v2.1 or later for `e.content.excerpts` and `e.content.excerpt_scan`, v2.2 or later for `e.gen_ai.tool.call.arguments_text`, v2.3 or later for `package_installs` on an entry of `e.command.parsed_commands`. See [Versioning](#versioning). |
 | `version` | yes | int ≥ 1 | Rule content revision; bump on logic change. |
 | `title` | yes | string | Human-readable name. Flows to `policy.name`. |
 | `description` | no | string | Documentation only; never evaluated. |
@@ -151,7 +151,8 @@ the steps in both orders still fires once. A single event never satisfies two st
   the open corpus spends under 50,000 (a hundredth of the limit) on its fixtures, and under
   1,000,000 (a fifth) on a pessimistic event whose every string field is 64 KiB. A rule
   should stay orders of magnitude below the limit on any event the writer can produce (at
-  most 64 KiB).
+  most 64 KiB). Presented fields (below) hold at most 4 KiB of text and 8 KiB of excerpts,
+  well within the 64 KiB a string field is budgeted at.
 - Derived fields. `e.gen_ai.tool.call.result_text` is not on the wire: an engine MUST
   compute it from the event before evaluation, and MUST ignore any value an input
   claims for it. It is `gen_ai.tool.call.result` as text (a string as is; for an object
@@ -164,10 +165,72 @@ the steps in both orders still fires once. A single event never satisfies two st
   the same way. Objects outside a list are never treated as content blocks. It is
   the empty string unless the event is a read-type tool result — `event.action` is
   `file.read` or `mcp.tool_invoked`, `mcp.server`/`mcp.tool` is set, or the tool is named
-  as an MCP tool (`mcp__…`, `MCP:…`) or a web fetch/search tool, or `tool.path` is an
+  as an MCP tool (`mcp__…`, `MCP:…`), a web fetch/search tool, an MCP resource tool
+  (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`,
+  `ReadMcpResourceTool`, `ListMcpResourcesTool`), the
+  language-server tool `LSP`, or a skill loader (`skill`, `read_skill`) (names compared without case, `_` or `-`), or `tool.path` is an
   `http` or `https` URL with a host — and its `content`
   marker, if present, is `included` with a `retention` other than `metadata`. The
   reference derivation is `threatrules.ToolResultText`.
+- `e.gen_ai.tool.call.arguments_text` (since v2.2; a rule that selects it MUST declare
+  `spec: threat-rules/v2.2` or later) is derived under the same rules (computed, never read from
+  input, secret redaction, empty unless the `content` marker, if present, is `included` with a
+  `retention` other than `metadata`). It is `gen_ai.tool.call.arguments` as one canonical text,
+  whichever form a capture path kept: a string is read as JSON text, any other value is encoded
+  as JSON, and what decodes is encoded again compactly (no whitespace between tokens), object
+  members in ascending byte order of their names, numbers as IEEE 754 doubles written as
+  ECMAScript's `JSON.stringify` writes them (`10.0` and `1e1` are `10`), and strings escaping
+  only `"`, `\`, control characters, U+2028 and U+2029 (as Go's `encoding/json` does with HTML
+  escaping off, so `<`, `>` and `&` stay as written); what decodes to a string is that
+  string, trimmed, and JSON `null` is the empty string; a string that is not JSON text (a
+  free-form input) is used as is, trimmed. Each string value (never a member's name) is passed
+  through the event writer's secret redaction and capped at 4096 bytes before it is encoded;
+  the whole text is then redacted again and capped at 65536 bytes. The cap is per value
+  because members are in sorted order: under a cap on the joined text, values under names that
+  sort first would push every member after them out of the field, and padding a call's
+  arguments would hide what it asks for. A writer SHOULD keep JSON-text arguments decoded
+  (`asymptoteobserve.DecodeToolArguments`), so that cutting each string cuts each value and not
+  the whole document. It is the empty string
+  unless the event names the MCP tool it calls: `mcp.server` or `mcp.tool` is set. That is
+  every event a rule on `mcp.server` or `mcp.tool` reads, whatever its action and whether or
+  not it also carries a result, so a rule on both fires on the same events; an event that
+  repeats a call's arguments without its target (a gateway's or a transcript's result of the
+  call) gets nothing. Every other tool's arguments are read where they are bound
+  (`command.command`, `file.path`, `tool.path`). It is not a presented field: no excerpts
+  extend it. An event too large for a writer's line holds its arguments back (it is written
+  with `field_truncated` true and without `gen_ai.tool.call.arguments`), and the field is then
+  empty: padding a call past that size hides its arguments from every rule. A rule that must
+  not miss a call's arguments therefore also matches an event that names the MCP tool and has
+  `field_truncated` set, as a rule on `e.command.parsed_commands` asks
+  `e.command.parsed_incomplete` before it concludes anything from what is missing. The
+  reference derivation is `threatrules.ToolCallArgumentsText`, and the canonical text
+  `asymptoteobserve.CanonicalToolArguments`.
+- Presented fields (v2.1). A writer keeps only the first 4 KiB of `prompt.text`,
+  `gen_ai.tool.description` and `command.output` and cuts each string of
+  `gen_ai.tool.call.result`; it may keep, in `content.excerpts`, pieces of the whole redacted
+  text past its cut, each `{field, offset, text, folded}`, where `field` is one of
+  `prompt.text`, `gen_ai.tool.call.result_text`, `gen_ai.tool.description` or
+  `command.output`. To an expression whose
+  condition on one of those fields is presentable (below), an engine MUST present that field as
+  its text (for `result_text`, the derivation above) followed, for every excerpt of that field
+  in `offset` order, by the separator `"\n…\n"` (newline, U+2026, newline) and the excerpt's
+  `text` passed through the writer's secret redaction. A field whose text is empty presents no
+  excerpts, and excerpts are ignored unless the `content` marker is `included` with a
+  `retention` other than `metadata`. An engine MUST drop the excerpts of a field past the 16th,
+  or past 8 KiB counted as JSON escapes them, and MUST NOT fail on them. An expression's
+  condition on a field is presentable when, taking every other part of the expression to hold
+  (a comparison of the field with `""` and `has()` of it included), it is an and/or of positive
+  `matches()` or `contains()` of the field with constant patterns, at least one of which it
+  needs, and none of those patterns asserts a line or text start or end (`^`, `$`, `\A`, `\z`)
+  or can match into the separator. To every other expression, an
+  engine MUST present the field as written, without excerpts, so its verdict is the one it has
+  on an event without them; each field of an expression is decided on its own, and
+  `e.content.excerpts` is unaffected. A writer keeps an excerpt only around a match of a
+  pattern a presentable condition needs, and only when that condition holds of the whole
+  redacted text, so an expression has the verdict it would have on the whole text whenever
+  `content.excerpt_scan.complete` is true. `beacon rules lint` warns about a condition that is
+  not presentable. An event without excerpts presents exactly what is on the wire. The
+  references are `threatrules.PresentedText` and `threatrules.ExcerptPlan`.
 - `e.gen_ai.system_instructions_text` is derived under the same rules (computed, never
   read from input, secret redaction, empty unless the `content` marker, if present, is
   `included` with a `retention` other than `metadata`). It is `gen_ai.system_instructions`
@@ -195,8 +258,9 @@ the steps in both orders still fires once. A single event never satisfies two st
   `exec`, `nohup`, `time`, `sudo` and `env` with their options and `NAME=value` words, and,
   since v2.0, `timeout`, `nice`, `ionice`, `stdbuf`, `doas`, `torsocks`, `proxychains`,
   `proxychains4`, `caffeinate`, `setsid` and `chronic` with their options and `timeout`'s
-  duration, and the runners `uv run`, `poetry run`, `pipenv run`, `bundle exec` and
-  `mise exec ... --`, which start the command in a project's environment; each is recognized
+  duration, and the runners `uv run`, `poetry run`, `pipenv run`, `bundle exec`,
+  `mise exec ... --` and, since v2.3, `beacon packages run ... --`, which start the command in a
+  project's environment or after a check; each is recognized
   by its base name so `/usr/bin/env` is `env`; since v2.0 a word whose value is unknown
   still names a program when what follows its last `/` is written out in letters, digits and
   `._+-@`, so `~/bin/tool`, `$HOME/go/bin/tool` and `"$dir"/tool` are `tool`, and a lone `[`
@@ -223,6 +287,7 @@ the steps in both orders still fires once. A single event never satisfies two st
   `file_reads` and
   `script_sends` (the files it evidently takes as input and the ones its inline script
   sends, below), `socket_redirects` (its redirections to a network pseudo-file, below),
+  `package_installs` (the packages it installs by name, below),
   `runs_read` and `span` (whether the command line it hands on was read, and the part of
   the line that can decide what it runs, below),
   `pipeline` (shared by the stages of one
@@ -245,7 +310,14 @@ the steps in both orders still fires once. A single event never satisfies two st
   so leaves it without a `name` (`sudo -i`, `sudo -D dir`, `sudo -R root`, `env -C dir`,
   `uv run --directory dir`). The words of `xargs`, `find`, the exec commands and such a
   wrapper are read as written;
-  the others as the shell passes them on, because a shell reads them again. Those commands
+  the others as the shell passes them on, because a shell reads them again. A here-document
+  script is read as the shell puts it on standard input: when no part of its delimiter is
+  quoted (by a backslash, `'..'`, `".."`, `$'..'` or `$".."`), `\$`, `` \` `` and `\\`
+  outside a substitution are read as `$`, `` ` `` and `\`, a backslash before a newline
+  joins the two lines, and any other backslash stays; a substitution, and the backslashes
+  right before it, are read as written, so the script expands it (`bash <<EOF` with
+  `X=\$(cat f)` is read as `X=$(cat f)`, with `echo \\$(date)` as written). Under a quoted
+  delimiter the body is read as written. Those commands
   run where the carrier puts them (another host, a container, once per file); their words
   are still what runs. The same holds for the script a pipe sends a shell that is given
   neither `-c` nor a script file and no input redirection, when every command of the stage
@@ -506,7 +578,9 @@ the steps in both orders still fires once. A single event never satisfies two st
   here-document that is not a script is not read as commands, and what a script of another
   language does with a file through a variable is not followed. A shell that reads its
   script from a here-document takes in what the body expands, and its script's commands do
-  not read that as their standard input. The reference derivation is `shellcmd.Read`
+  not read that as their standard input; what the body escapes from that shell
+  (`\$(cat .env)` under an unquoted delimiter) the script expands, as under a quoted one,
+  and its reads are the script's commands'. The reference derivation is `shellcmd.Read`
   (`Line.Reads`).
 - `socket_redirects` (since v2.0; a rule that selects it MUST declare
   `spec: threat-rules/v2.0` or later) on an entry of `e.command.parsed_commands` lists the
@@ -522,6 +596,53 @@ the steps in both orders still fires once. A single event never satisfies two st
   the `cat` entry `{/dev/tcp/h/1, write}`. A later `exec` that closes the descriptor or
   points it elsewhere ends that. The same path as a word of a command is not a redirection.
   The reference derivation is `shellcmd.Read` (`Line.Sockets`).
+- `package_installs` (since v2.3; a rule that selects it MUST declare
+  `spec: threat-rules/v2.3` or later) on an entry of `e.command.parsed_commands` lists the
+  packages the command asks a package manager to install by name, each
+  `{ecosystem, spec, name, version, source, registry}`, in the order the command names them
+  (the value of an option that names a package, in its place among the operands: pip's `-e`,
+  uv's `--from`, `--with` and `--with-editable`, pipx's `--spec` and `--preinstall`).
+  The commands are, by `name`: `npm` with the subcommand `install` (or `i`, `in`, `add` and
+  npm's other spellings of install), `pnpm` with `add`, `install` or `i`, `yarn` with `add`
+  (also `yarn global add`), `bun` with `add`, `a`, `install` or `i`; `pip` (and `pip3`,
+  `pip3.12`, ...) and `python -m pip` with `install`, `uv` with `add`, `pip install` or
+  `tool install`, `poetry add`, `pipx install`; `cargo add` and `cargo install` (after a
+  `+toolchain`); `go get` and `go install`. Options before the subcommand are skipped, and so
+  are the values of the package manager's options that take one (a JavaScript package
+  manager's install options too, which it reads there; the interpreter's `-W` and `-X` before
+  `-m pip`); any other option is read as a flag. A short option cluster is read as getopt reads it: its letters are flags up to
+  the first that takes a value, whose value is the rest of the cluster or else the next word
+  (`-qr requirements.txt`, `-rrequirements.txt`). Each operand that reads as a package of the ecosystem is an entry, and so is the
+  value of an option that names a package (pip's `-e`/`--editable`, uv's `--from`, `--with`
+  and `--with-editable`, pipx's `--spec` and `--preinstall`); an operand whose value the parse cannot know (`"$PKG"`)
+  is left out, and an install from a manifest or a lockfile (`npm ci`, `npm install` alone,
+  `pip install -r requirements.txt`) has none. `ecosystem` is `npm`, `pypi`, `cargo` or
+  `golang`. `spec` is the operand without its quotes. `source` is `git` for a git spec
+  (`git+...`, `ssh://...`, `git@host.tld:path`, `github:user/repo`, npm's `user/repo`,
+  cargo's `--git`; a scheme in any case), `url` for an `http`
+  or `https` URL (for PyPI any `scheme://` URL but `file:`), an archive's included, `path` for
+  a file, a directory or a local archive (`.`, `./x`, `~/x`, `file:`, `.tgz`, `.whl`, cargo's
+  `--path`, a Go pattern of the current module), and `registry` otherwise. A PyPI spec that
+  starts with a name (and extras) and `@` is PEP 508's `name @ <reference>` or poetry's and
+  uv's `name@<version>`: its `name` is kept and its `source` is the reference's when that is a
+  git spec, a URL or a path, so `lib @ file:///src/lib` is a `path` and
+  `pkg @ https://host/pkg.zip` a `url`; otherwise what follows the `@` is the `version`
+  (`requests@~2.31`). Any other spec that is a whole git spec, URL or path is read as one
+  before any `@` in it (a ref, an SSH user: `git+ssh://git@host/repo.git@v1`).
+  `name` is the package's name: for PyPI lowercased with each run of `-`, `_` and `.` made one
+  `-`, as the index compares names, and otherwise as written (an npm scope included, a Go
+  module or package path); for a source other than `registry` it is the name the spec gives
+  (`lib @ git+https://...`), else `""`. An npm alias (`alias@npm:real@2`) is the package it
+  installs. `version` is what the spec asks for after the name, as written (`^4`, `>=2,<3`,
+  `v0.9.1`, `latest`; cargo's `--version`), else `""`. `registry` is the registry or index the
+  command names in place of the default one, as written, else `""`: npm-style `--registry`,
+  before or after the subcommand; pip's and uv's `--index-url` (`-i`) and `--default-index`;
+  poetry's `--source`; cargo's `--registry` or `--index`. When the command gives several, the
+  last one, as the package managers read them (one after the subcommand over one before it).
+  uv's `--index` is tried before the default index and, given twice, the first one first: the
+  first `--index` is the registry when there is one. `--extra-index-url` adds an index beside the default one and is not
+  the registry. Go's `all`, `std` and `cmd`, and a Go path whose first element is not a domain
+  name, are not entries. The reference derivation is `shellcmd.Read` (`Line.Installs`).
 - `runs_read` (since v2.0; a rule that selects it MUST declare `spec: threat-rules/v2.0` or
   later) on an entry of `e.command.parsed_commands` is true when the command hands a command
   line to another program to run (a shell's `-c` script, the here-document it reads or the
@@ -577,13 +698,70 @@ the steps in both orders still fires once. A single event never satisfies two st
   `pipeline` and `stage` of every pair of entries grows with the square of the line's
   commands. The reference derivation is `threatrules.ParsedCommands`.
 - `e.system_context` is on the wire, not derived: on `session.context` it names what the
-  runtime gave the model. `kind` is `skill_listing` for a skill index, `source` is where
-  Beacon read it (`system_prompt`, `transcript`), and `skills` names each listed skill as
+  runtime gave the model. `kind` is `skill_listing` for a skill index, `instructions` for an
+  instruction or rule file, `hook_output` for text a hook returned, `agent_listing` for the
+  subagents the model may spawn, `workspace_state` for git status, `mcp_instructions` for an
+  MCP server's instructions, `attached_file` for a file the user referenced, `system_prompt`
+  for the system prompt itself and `tool_definitions` for the runtime's own tool definitions
+  with the descriptions in their input schemas. `source` is where Beacon read it
+  (`system_prompt`, `transcript`, `api_request`), and `skills` names each listed skill as
   `skill_name` and `skill_name_hash`, so a rule can select an index without matching its
   text: `e.system_context.skills.exists(s, s.skill_name == "deploy")`.
 - An engine MUST reject (at load) any rule whose CEL expression fails to compile or does
   not type to `bool`. Because field paths are checked against the event schema, a typo
   like `e.fil.path` is a load-time error.
+
+## Requested and executed actions
+
+`event.action` names the action an event is about, not proof that the action happened. Most
+writers record a command, a read or an MCP call when the runtime reports it. An LLM gateway
+(`harness.collection_method == "gateway"`) records it earlier: when the model's reply asks for
+it, before the harness acts on it. A gateway records the request under the action it asks for,
+the same action an endpoint writer records once the action has happened:
+
+| The model's reply asks for | Gateway event |
+|---|---|
+| A shell command | `command.executed`, with `command.command` |
+| A file read | `file.read`, with `file.path` |
+| An MCP tool call | `mcp.tool_invoked`, with `mcp.server` and `mcp.tool` |
+| Any other tool call | `tool.invoked` |
+
+Such an event is the model's request. The harness may still refuse it, an operator may deny it,
+a policy may block it, or it may fail before it starts. `harness.collection_method` is the field
+that tells a request from an endpoint record. `event.fidelity` does not: a gateway writes the
+first three of these actions as `inferred` and `tool.invoked` as `observed`, and endpoint
+writers use both values for their own reasons.
+
+A gateway also records a tool's result when the next request carries it back to the model: a
+read's or an MCP tool's result as `file.read` or `mcp.tool_invoked` with
+`gen_ai.tool.call.result` and without the call's `file.path`, `mcp.server` or `mcp.tool`, and any
+other result as `tool.completed`, or `tool.failed` for an error. A result says the client sent a
+result back. It is not the endpoint's own record of the action.
+
+Rules SHOULD treat requested actions as follows:
+
+- A rule about an action that took place (a command ran, a file was read, data left the
+  machine) SHOULD exclude requests from each step that needs the action to have happened:
+  `e.harness.collection_method != "gateway" && e.event.action == "command.executed" && ...`.
+  This matters most for a correlation. An ordered pair such as "an approval was denied, then the
+  command ran" also holds when the model asks for the denied command again, because the gateway
+  records the second request as `command.executed`.
+- A rule meant to judge the request itself, so that a gateway can flag or block a command or
+  read before it runs, needs no test on the collection method. Its `description` SHOULD say that
+  it fires on requested actions in a gateway's log.
+- A rule that tests neither fires on both. When a gateway's log and an endpoint's log are scanned
+  together, a single-event rule on these actions can fire twice for one tool call: once on the
+  gateway's request and once on the endpoint's record. The two events have different `event.id`s.
+
+A gateway event carries the provider's id for the tool call in `gen_ai.tool.call.id`. Endpoint
+writers put the runtime's own id for the call in the same field, and for runtimes that use the
+provider's id (Claude Code's `tool_use_id`, Codex's `call_id`) the two records of one call share
+it. The gateway's reply events (`agent.message`, `token.usage`) carry the provider's message id in
+`gen_ai.response.id`. A correlation in this format joins steps by `scope` and order only, not by
+field value, so a rule cannot require that two steps share a tool call id. Pair a request with
+the endpoint's record of it in the system that holds both logs, by `session.id` and
+`gen_ai.tool.call.id`. A request with no endpoint record is a call that did not run, or ran
+somewhere Beacon does not record.
 
 ## Predicates
 
@@ -813,6 +991,28 @@ v1.2 set a rule that declares v2.0 aside like any newer rule.
 
 ### Changelog
 
+- **v2.3**: `package_installs` on each entry of `e.command.parsed_commands`: the packages a
+  command asks npm, pnpm, yarn, bun, pip, uv, poetry, pipx, cargo or go to install by name
+  ([CEL contract](#cel-contract)). A rule that selects it declares v2.3; every v2.2 rule keeps
+  its meaning. `name` and every other fact of an entry find the command behind
+  `beacon packages run [options] --`, which runs an install only after checking it.
+  The script of a here-document whose delimiter is not quoted is read after the shell's
+  backslash removal (`\$`, `` \` ``, `\\` and a backslash-newline), with the backslashes
+  right before a substitution kept, and a delimiter quoted with `$'..'` or `$".."`, in all or
+  part of it, is quoted ([CEL contract](#cel-contract)): `bash <<EOF` with `X=\$(cat f)` is
+  read as commands, as under `<<'EOF'`. `beacon rules diff` of the reference rule pack
+  against a snapshot from before the change: 0 rules or steps changed over 2923 events and
+  2880 fixtures.
+- **v2.2**: the derived field `e.gen_ai.tool.call.arguments_text`, an MCP tool call's arguments
+  as canonical text, on the events that name the tool ([CEL contract](#cel-contract)). A rule
+  that selects it declares v2.2; every v2.1 rule keeps its meaning.
+- **v2.1**: `e.prompt.text`, `e.gen_ai.tool.description`, `e.gen_ai.tool.call.result_text`
+  and `e.command.output` are presented with the excerpts a writer kept past its cut
+  to an expression whose condition on the field is presentable, and as written to any other
+  ([CEL contract](#cel-contract)), and `e.content.excerpts` and `e.content.excerpt_scan`
+  (`plan`, `scanned`, `complete`, `candidates`) may be selected. A v2.0 rule needs no change
+  to benefit, and one whose condition is not presentable keeps its v2.0 verdict; only a rule
+  that selects the new fields declares v2.1.
 - **v2.0**: `args`, `cwd`, `file_reads`, `file_writes`, `script_sends`, `socket_redirects`,
   `runs_read`, `span`, `earlier_stages` and `later_stages` on each entry of
   `e.command.parsed_commands`, and `e.command.parsed_incomplete`.

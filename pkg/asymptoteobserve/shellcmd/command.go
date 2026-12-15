@@ -160,6 +160,21 @@ func wrapperOf(words []Word) (spec *wrapperSpec, skip int) {
 		if sub("exec") {
 			return &wrapperPlain, 2
 		}
+	case "beacon":
+		// beacon packages run [options] -- command: the command is what follows the -- or the
+		// options, which are run's own (--fail-on and --fail-on-vuln take a value).
+		if len(words) > 2 && sub("packages") && words[2].Known && words[2].Text == "run" {
+			for i := 3; i < len(words) && words[i].Known; i++ {
+				switch t := words[i].Text; {
+				case t == "--":
+					return &wrapperPlain, i + 1
+				case t == "--fail-on" || t == "--fail-on-vuln":
+					i++
+				case !strings.HasPrefix(t, "-"):
+					return &wrapperPlain, i
+				}
+			}
+		}
 	case "mise":
 		// mise exec [tool@version].. -- command: the command is what follows the --. With -c
 		// it is a string, and -C runs it somewhere else.
@@ -256,6 +271,15 @@ func (c Command) Name() string {
 	return c.unwrapped.name
 }
 
+// ProgramIndex is the index in Argv of the unwrapped command's program name. It is -1 when the
+// wrappers do not run a command here, or the command name is absent or unknown.
+func (c Command) ProgramIndex() int {
+	if c.unwrapped.how != ran || c.unwrapped.name == "" || c.unwrapped.at >= len(c.Argv) {
+		return -1
+	}
+	return c.unwrapped.at
+}
+
 // ArgsText returns the words after the unwrapped command's name as text, one word per line, so
 // that one regular expression can ask for whole words that follow each other: "auth\ntoken" for
 // `sudo gh auth token`. A word whose value is unknown is an empty line, and a newline inside a
@@ -327,9 +351,9 @@ var (
 	// whether that command is allowed and does not run it. -e (sudoedit) edits its operands,
 	// and -K, -V and -h take no command.
 	wrapperSudo = wrapperSpec{
-		optionSpec: optionSpec{short: "CDghpRTtUu", long: []string{
-			"--chdir", "--chroot", "--close-from", "--group", "--host", "--prompt", "--role",
-			"--command-timeout", "--type", "--other-user", "--user",
+		optionSpec: optionSpec{short: "CDacghpRrTtUu", long: []string{
+			"--auth-type", "--chdir", "--chroot", "--close-from", "--group", "--host", "--login-class",
+			"--prompt", "--role", "--command-timeout", "--type", "--other-user", "--user",
 		}},
 		moves:       optionSpec{short: "DRi", long: []string{"--chdir", "--chroot", "--login"}},
 		runsNothing: optionSpec{short: "lvKV", long: []string{"--list", "--validate", "--remove-timestamp", "--version", "--help"}},

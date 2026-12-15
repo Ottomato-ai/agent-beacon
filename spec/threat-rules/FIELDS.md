@@ -8,10 +8,14 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 
 | Field | Type |
 |---|---|
+| `e.action.id` | string |
+| `e.action.kind` | string |
+| `e.action.replay_of` | string |
 | `e.approval.decision` | string |
 | `e.approval.reason` | string |
 | `e.approval.required` | bool |
 | `e.branch` | string |
+| `e.client.address` | string |
 | `e.command.command` | string |
 | `e.command.duration_ms` | int |
 | `e.command.exit_code` | int |
@@ -19,6 +23,11 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.command.parsed_commands` | list(asymptoteobserve.ParsedCommand) |
 | `e.command.parsed_incomplete` | bool |
 | `e.content.bytes` | int |
+| `e.content.excerpt_scan.candidates` | int |
+| `e.content.excerpt_scan.complete` | bool |
+| `e.content.excerpt_scan.plan` | string |
+| `e.content.excerpt_scan.scanned` | int |
+| `e.content.excerpts` | list(asymptoteobserve.ContentExcerpt) |
 | `e.content.hash` | string |
 | `e.content.included` | bool |
 | `e.content.redacted` | bool |
@@ -36,6 +45,7 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.event.fidelity` | string |
 | `e.event.id` | string |
 | `e.event.kind` | string |
+| `e.event.repeat` | bool |
 | `e.field_truncated` | bool |
 | `e.file.diff` | string |
 | `e.file.diff_bytes` | int |
@@ -79,6 +89,7 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.gen_ai.retrieval.query_text` | string |
 | `e.gen_ai.system_instructions_text` | string |
 | `e.gen_ai.token.type` | string |
+| `e.gen_ai.tool.call.arguments_text` | string |
 | `e.gen_ai.tool.call.id` | string |
 | `e.gen_ai.tool.call.result_text` | string |
 | `e.gen_ai.tool.description` | string |
@@ -95,6 +106,7 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.handoff.source_harness` | string |
 | `e.handoff.source_session_id` | string |
 | `e.harness.collection_method` | string |
+| `e.harness.compat_source` | string |
 | `e.harness.config_path` | string |
 | `e.harness.executable_path` | string |
 | `e.harness.name` | string |
@@ -111,6 +123,10 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.mcp.server` | string |
 | `e.mcp.session.id` | string |
 | `e.mcp.tool` | string |
+| `e.meeting.id` | string |
+| `e.meeting.participants` | list(string) |
+| `e.meeting.start` | string |
+| `e.meeting.title` | string |
 | `e.message` | string |
 | `e.model` | string |
 | `e.network.protocol.name` | string |
@@ -124,6 +140,7 @@ Regenerate with `beacon rules fields --markdown > spec/threat-rules/FIELDS.md`.
 | `e.policy.reason` | string |
 | `e.product` | string |
 | `e.prompt.id` | string |
+| `e.prompt.message_id` | string |
 | `e.prompt.text` | string |
 | `e.repository` | string |
 | `e.rpc.response.status_code` | string |
@@ -202,9 +219,21 @@ A field marked with a spec version needs a rule that declares that version or la
   `text` part, one per line (a bare string as is), when content was retained. These are
   runtime-provided instructions such as a skill index, never operator prompt text.
   Each part is capped at 4096 bytes and secret-redacted like other retained text; empty otherwise.
+- `e.gen_ai.tool.call.arguments_text` (spec v2.2): `gen_ai.tool.call.arguments` as text, only on an event that names
+  the MCP tool it calls (`mcp.server` or `mcp.tool`) and whose content was retained: the
+  events a rule on `mcp.server` and `mcp.tool` reads, so a rule on both fires as often.
+  The JSON text a runtime wrote and the object a hook kept read alike: decoded and encoded
+  again compactly, keys sorted, without HTML escaping; text that is not JSON as is.
+  Each string value is capped at 4096 bytes and secret-redacted, so padding hides no member;
+  the whole is capped at 65536 bytes. Empty otherwise, and on an event too large to write
+  whole, which holds its arguments back and sets `field_truncated`: a rule that must not
+  miss a call's arguments also matches an MCP call with `field_truncated` set.
 - `e.gen_ai.tool.call.result_text`: `gen_ai.tool.call.result` as text, only on read-type tool
-  results (`file.read`, `mcp.tool_invoked`, MCP-named tools, web fetch/search tools, a
-  `tool.path` that is an http(s) URL) whose content was retained. String leaves of an
+  results (`file.read`, `mcp.tool_invoked`, MCP-named tools, web fetch/search tools, MCP
+  resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`,
+  `ReadMcpResourceTool`, `ListMcpResourcesTool`),
+  the language-server tool `LSP`, skill loaders (`skill`, `read_skill`), a `tool.path` that is an http(s) URL) whose content was
+  retained. String leaves of an
   object or list result are joined one per line;
   content blocks in a list contribute their text without metadata or encoded bytes.
   Capped at 4096 bytes and secret-redacted like other retained text; empty otherwise.
@@ -226,6 +255,7 @@ Each entry of `e.command.parsed_commands`.
 | `file_reads` | list({path, via}) | v2.0 | The files whose content it takes in, each path as written without its quotes (`~/.aws/credentials`, `$HOME/.netrc`). `via` is `direct` for a file it opens, `stdin` for one that reaches its standard input by a redirection or a pipe, `argument` for one a substitution or a variable writes into its words. |
 | `script_sends` | list(string) | v2.0 | The paths an inline python, node, bun, deno, ruby or php script sends over the network: opened inside a call that sends, or held by a variable used there. Headers, credentials and URL parameters are not data. Each is also one of `file_reads`. |
 | `socket_redirects` | list({path, op}) | v2.0 | Its redirections to or from bash's `/dev/tcp/host/port` and `/dev/udp/host/port`, also through a descriptor an earlier `exec` opened; `op` is `write`, `read` or `readwrite`. |
+| `package_installs` | list({ecosystem, spec, name, version, source, registry}) | v2.3 | The packages it asks a package manager to install by name, each `{ecosystem, spec, name, version, source, registry}`: npm, pnpm, yarn and bun adding a package, pip, uv, poetry and pipx installing one, `cargo add`/`install`, `go get`/`install`. `ecosystem` is `npm`, `pypi`, `cargo` or `golang`; `source` is `registry`, `git`, `url` or `path`; `registry` is the registry or index the command names. An install from a manifest or lockfile names none. |
 | `pipeline` | int | v1.2 | Identifies the command's pipeline: the stages of one pipeline share it. |
 | `stage` | int | v1.2 | The command's 0-based position in its pipeline. |
 | `earlier_stages` | list(int) | v2.0 | The indexes, in this list, of the commands at earlier stages of its pipeline. A rule about two stages of a pipeline asks these and `later_stages`, not every command of the line. |

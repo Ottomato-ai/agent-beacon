@@ -40,8 +40,30 @@ type settingsHookRef struct {
 	// picks the matching one.
 	Shell      string `json:"shell,omitempty"`
 	ShowOutput *bool  `json:"show_output,omitempty"`
+	// IncludeMCPMetadata is Augment Auggie's opt-in for an MCP call's server and tool names
+	// (`mcp_metadata`) on its PreToolUse and PostToolUse payloads. Omitted by default, so no other
+	// runtime's entries change.
+	//
+	// The key lives in a namespace users write too, and a JS loader that tests truthiness accepts
+	// `"true"` or `1` there, so a value that is not a JSON boolean reads as unset instead of failing
+	// every read of the file -- the failure Timeout's type once caused. Such a value is unchanged
+	// on read, so preserveUnmodelledJSON writes the user's own bytes back.
+	IncludeMCPMetadata lenientBool `json:"includeMCPMetadata,omitempty"`
 
 	raw json.RawMessage
+}
+
+// lenientBool decodes a JSON boolean and reads any other value as false, without an error.
+type lenientBool bool
+
+func (b *lenientBool) UnmarshalJSON(data []byte) error {
+	var value bool
+	if err := json.Unmarshal(data, &value); err != nil {
+		*b = false
+		return nil
+	}
+	*b = lenientBool(value)
+	return nil
 }
 
 // The alias types have the same fields and no methods, so the custom methods below can use the
@@ -159,21 +181,50 @@ func readSettingsHooks(path string) (settingsHooksFile, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err == nil {
-		if err := json.Unmarshal(data, &settings.values); err != nil {
-			return settingsHooksFile{}, err
-		}
-		if rawHooks, ok := settings.values["hooks"]; ok {
-			if err := json.Unmarshal(rawHooks, &settings.hooks); err != nil {
-				return settingsHooksFile{}, err
-			}
-		}
+		return parseSettingsHooks(data)
 	} else if !os.IsNotExist(err) {
 		return settingsHooksFile{}, err
+	}
+	return settings, nil
+}
+
+// parseSettingsHooks reads a hooks file's text; empty text is a file with no hooks yet.
+func parseSettingsHooks(data []byte) (settingsHooksFile, error) {
+	settings := settingsHooksFile{
+		values: map[string]json.RawMessage{},
+		hooks:  map[string][]settingsHookGroup{},
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return settings, nil
+	}
+	if err := json.Unmarshal(data, &settings.values); err != nil {
+		return settingsHooksFile{}, err
+	}
+	if rawHooks, ok := settings.values["hooks"]; ok {
+		if err := json.Unmarshal(rawHooks, &settings.hooks); err != nil {
+			return settingsHooksFile{}, err
+		}
+	}
+	if settings.values == nil {
+		settings.values = map[string]json.RawMessage{}
 	}
 	if settings.hooks == nil {
 		settings.hooks = map[string][]settingsHookGroup{}
 	}
 	return settings, nil
+}
+
+// empty reports whether the file holds nothing: no hooks and no other setting.
+func (settings settingsHooksFile) empty() bool {
+	if len(settings.hooks) > 0 {
+		return false
+	}
+	for key := range settings.values {
+		if key != "hooks" {
+			return false
+		}
+	}
+	return true
 }
 
 func (settings settingsHooksFile) marshal() ([]byte, error) {
@@ -210,6 +261,16 @@ func installSettingsEndpointHookGroups(path, platform string, endpointHooks map[
 	if err != nil {
 		return err
 	}
+	data, err := settings.withEndpointHookGroups(platform, endpointHooks)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
+// withEndpointHookGroups is the file's text with Beacon's hooks for platform replaced by
+// endpointHooks, everything else kept.
+func (settings settingsHooksFile) withEndpointHookGroups(platform string, endpointHooks map[string][]settingsHookGroup) ([]byte, error) {
 	removeSettingsEndpointHooksFromLoaded(&settings, platform)
 	for eventName, groups := range endpointHooks {
 		if len(groups) == 0 {
@@ -218,11 +279,7 @@ func installSettingsEndpointHookGroups(path, platform string, endpointHooks map[
 		merged := mergeSettingsEndpointHook(settings.hooks[eventName], groups[0], platform)
 		settings.hooks[eventName] = append(merged, groups[1:]...)
 	}
-	data, err := settings.marshal()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0600)
+	return settings.marshal()
 }
 
 func removeSettingsEndpointHooksFromLoaded(settings *settingsHooksFile, platform string) bool {

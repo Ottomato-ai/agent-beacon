@@ -737,6 +737,43 @@ a deny raised while answering the second cannot take effect, because that event
 is observation-only, so the seam declines to raise one there rather than writing
 denial telemetry for a call that was not denied.
 
+The Snowflake Cortex Code integration merges its entries into the `hooks`
+object of Cortex Code's `hooks.json` (`$CORTEX_HOME`, else
+`$SNOWFLAKE_HOME/cortex`, else `~/.snowflake/cortex`), or at project scope
+`.cortex/settings.json`, which Cortex Code loads only in a trusted folder. The
+shared settings writer keeps every other key and hook. Cortex Code also runs the
+hooks in `~/.claude/settings.json`; Beacon's Claude Code hook recognizes such a
+run (`CORTEX_PROJECT_DIR` set, a `.json` transcript), records it as
+`cortex_code`, and writes nothing when Beacon's own Cortex Code hook runs the
+same subcommand. Beacon never registers `PermissionRequest` there: it carries no
+decision, and any hook for it turns off Cortex Code's headless auto-deny. Beacon
+writes nothing to a Cortex Code hook's stdout, which is added to the model's
+context; the policy seam denies with exit code 2. On Windows the hook command
+starts with PowerShell's call operator.
+
+The Auggie CLI integration merges its entries into the `hooks` object of
+Auggie's own `settings.json` (in `$AUGGIE_CODING_AGENT_DIR`, else
+`$AUGMENT_CACHE_DIR`, else `~/.augment`), or with `--level project` into the
+workspace's `.augment/settings.json`, which Auggie loads without a trust
+prompt. The file uses Claude Code's nested hook shape, so the shared settings
+writer keeps every other key and every hook that is not Beacon's. Auggie reads
+a nested entry's timeout in milliseconds, so Beacon writes `30000`, and the
+prompt event is `PromptSubmit`. The tool hooks set `includeMCPMetadata` so MCP
+calls carry their server name. Beacon writes nothing to an Auggie hook's
+stdout, which Auggie hands to the session; the policy seam denies with exit
+code 2.
+
+The Junie CLI integration merges its entries into the `hooks` object of
+Junie's own `$JUNIE_HOME/config.json` (default `~/.junie/config.json`), which
+uses Claude Code's hook shape, so the shared settings writer keeps every other
+key and every hook that is not Beacon's, including Junie-only fields such as
+`blockOnError`. It is user scope only, because Junie ignores the hooks in a
+project's `.junie/config.json` as untrusted. Beacon never registers
+`PermissionRequest` there: on Junie a hook that exits 0 without a decision
+approves the action, so registering one would switch off every permission
+dialog. Beacon writes nothing to a Junie hook's stdout, because plain stdout is
+added to the model's context; the policy seam denies with exit code 2.
+
 The Hermes Agent integration writes shell-hook entries into
 `~/.hermes/config.yaml`. Hermes prompts for first-use consent for each
 `(event, command)` pair; for non-interactive gateway, cron, or CI runs, set

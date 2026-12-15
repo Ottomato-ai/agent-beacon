@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/testenv"
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/tokens"
@@ -80,6 +81,28 @@ func TestTokenUsageJSONReport(t *testing.T) {
 	}
 	if report.SessionDetail == nil || report.SessionDetail.SessionID != "session-1" || len(report.SessionDetail.Steps) != 3 {
 		t.Fatalf("session detail = %#v", report.SessionDetail)
+	}
+}
+
+func TestTokenUsageInsightsOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runtime.jsonl")
+	line := `{"timestamp":"2026-06-11T10:00:00Z","event":{"action":"token.usage"},"harness":{"name":"cursor"},"session":{"id":"s1"},"model":"claude-sonnet-4-5","gen_ai":{"context":{"used_tokens":93000,"limit_tokens":100000}}}` + "\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var notes bytes.Buffer
+	tokenUsageCmd.SetErr(&notes)
+	t.Cleanup(func() { tokenUsageCmd.SetErr(nil) })
+	out := runTokenUsageCommand(t, "--log-path", path, "--insights", "--json")
+	if !strings.Contains(notes.String(), "No input records reported all three cache accounting counters") {
+		t.Fatalf("missing telemetry note on stderr: %s", &notes)
+	}
+	var findings []tokens.Insight
+	if err := json.Unmarshal([]byte(out), &findings); err != nil || len(findings) != 1 || findings[0].Title != "Context pressure" {
+		t.Fatalf("insights JSON: %s (%v)", out, err)
+	}
+	if text := runTokenUsageCommand(t, "--log-path", path, "--insights"); !strings.Contains(text, "peak 93.0%") || !strings.Contains(text, "split the work") {
+		t.Fatalf("insights text: %s", text)
 	}
 }
 
@@ -317,5 +340,68 @@ func TestTokenUsageCoverageHarnessScopeIsCaseInsensitiveForUnknownRuntimes(t *te
 	}
 	if len(report.Runtimes) != 1 || report.Runtimes[0].Status != tokens.CoverageCovered || report.Runtimes[0].Tokens != 7 {
 		t.Fatalf("report = %+v, want the unknown runtime matched case-insensitively and covered", report.Runtimes)
+	}
+}
+
+// --since and --until take a duration back from now and a date as well as RFC3339 (issue #1493).
+func TestTokenUsageTimeFlagsTakeDurationsAndDates(t *testing.T) {
+	logPath := writeTokensFixtureLog(t)
+	previousNow := tokenUsageNow
+	tokenUsageNow = func() time.Time { return time.Date(2026, 6, 11, 10, 10, 0, 0, time.UTC) }
+	t.Cleanup(func() { tokenUsageNow = previousNow })
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"--since", "7m"}, 1}, // only the cost event at 10:05
+		{[]string{"--since", "1d"}, 4}, // every event
+		{[]string{"--until", "6m"}, 3}, // all but the cost event at 10:05
+		{[]string{"--until", "2026-06-10"}, 0},
+	} {
+		output := runTokenUsageCommand(t, append([]string{"--log-path", logPath, "--json"}, tc.args...)...)
+		var report tokens.Report
+		if err := json.Unmarshal([]byte(output), &report); err != nil {
+			t.Fatalf("%v: unmarshal JSON report: %v\n%s", tc.args, err, output)
+		}
+		if report.TotalEvents != tc.want {
+			t.Fatalf("%v: total events = %d, want %d", tc.args, report.TotalEvents, tc.want)
+		}
+	}
+}
+
+// A bad --since or --until names the flag and the forms it takes, not Go's layout string.
+func TestTokenUsageBadTimeFlagNamesTheFlag(t *testing.T) {
+	logPath := writeTokensFixtureLog(t)
+	for _, flag := range []string{"--since", "--until"} {
+		tokenUsageOpts = tokenUsageOptions{userMode: true}
+		if err := tokenUsageCmd.Flags().Parse([]string{"--log-path", logPath, flag, "last week"}); err != nil {
+			t.Fatalf("parse flags: %v", err)
+		}
+		err := runTokenUsage(tokenUsageCmd, nil)
+		want := "invalid " + flag + ` "last week": use a duration such as 24h or 7d, a date YYYY-MM-DD, or RFC3339`
+		if err == nil || err.Error() != want {
+			t.Fatalf("%s: error = %v; want %s", flag, err, want)
+		}
+	}
+}
+
+// A bucket that is not a positive duration asked for a time series the report would leave
+// out without a word (0, -1h), or failed with Go's own error, which did not say which flag.
+func TestTokenUsageBadBucketNamesTheFlag(t *testing.T) {
+	logPath := writeTokensFixtureLog(t)
+	for _, bucket := range []string{"hourly", "0", "-1h"} {
+		tokenUsageOpts = tokenUsageOptions{userMode: true}
+		if err := tokenUsageCmd.Flags().Parse([]string{"--log-path", logPath, "--bucket=" + bucket}); err != nil {
+			t.Fatalf("parse flags: %v", err)
+		}
+		err := runTokenUsage(tokenUsageCmd, nil)
+		want := `invalid --bucket "` + bucket + `": use a positive duration such as 1h or 15m`
+		if err == nil || err.Error() != want {
+			t.Fatalf("--bucket %s: error = %v; want %s", bucket, err, want)
+		}
+	}
+	output := runTokenUsageCommand(t, "--log-path", logPath, "--json", "--bucket", "1h")
+	if !strings.Contains(output, `"series"`) {
+		t.Fatalf("--bucket 1h report has no series:\n%s", output)
 	}
 }

@@ -63,7 +63,7 @@ func TestChatResponse(t *testing.T) {
 			id:    "chatcmpl-1",
 			model: "gpt-4o-2024-08-06",
 			stop:  "tool_calls",
-			usage: llm.Usage{InputTokens: 50, OutputTokens: 20, CacheRead: 32},
+			usage: llm.Usage{InputTokens: 50, OutputTokens: 20, CacheRead: 32, CacheReported: true},
 			parts: []string{
 				`assistant Assistant text "Checking."`,
 				`assistant Assistant call id=call_a name=get_weather args={"city":"Oslo"}`,
@@ -90,7 +90,7 @@ func TestChatResponse(t *testing.T) {
 			id:    "chatcmpl-2",
 			model: "gpt-4o",
 			stop:  "tool_calls",
-			usage: llm.Usage{InputTokens: 9, OutputTokens: 7, CacheRead: 4},
+			usage: llm.Usage{InputTokens: 9, OutputTokens: 7, CacheRead: 4, CacheReported: true},
 			parts: []string{
 				`assistant Assistant reasoning "Thinking."`,
 				`assistant Assistant text "Hello"`,
@@ -136,8 +136,7 @@ func TestChatResponseErrors(t *testing.T) {
 	}{
 		{
 			name: "stream error chunk",
-			body: `data: {"id":"chatcmpl-4","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n" +
-				`data: {"error":{"message":"Rate limit reached","type":"rate_limit_error","param":null,"code":"rate_limit_exceeded"}}` + "\n\n",
+			body: `data: {"error":{"message":"Rate limit reached","type":"rate_limit_error","param":null,"code":"rate_limit_exceeded"}}` + "\n\n",
 			want: "rate_limit_error: Rate limit reached",
 		},
 		{
@@ -154,5 +153,18 @@ func TestChatResponseErrors(t *testing.T) {
 				t.Fatalf("DecodeResponse = %+v, %v; want error containing %q", resp, err, tt.want)
 			}
 		})
+	}
+}
+
+// An error chunk after content has streamed ends the reply: the content the client was shown is
+// recorded, and the error is counted as a chunk the reply could not be recorded from.
+func TestChatStreamErrorAfterContent(t *testing.T) {
+	body := []byte(`data: {"id":"chatcmpl-4","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n" +
+		`data: {"error":{"message":"Rate limit reached","type":"rate_limit_error","param":null,"code":"rate_limit_exceeded"}}` + "\n\n" +
+		`data: {"id":"chatcmpl-4","choices":[{"index":0,"delta":{"content":" after"}}]}` + "\n\n")
+	checkStream(t, llm.OpenAIChat, body)
+	resp, err := DecodeResponse(llm.OpenAIChat, body)
+	if err != nil || llm.JoinText(resp.Parts) != "partial" || resp.Unread != 1 || !strings.Contains(resp.UnreadReason, "Rate limit reached") {
+		t.Fatalf("DecodeResponse = %+v, %v", resp, err)
 	}
 }

@@ -13,11 +13,6 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	DefaultStringLimit    = 4096
-	DefaultRawStringLimit = 2048
-)
-
 // redactedValue replaces a secret. Rules that match a labeled value keep the label (`token=`,
 // `Authorization: Bearer `, a URL's `scheme://user:`) and replace only the value, so the text still
 // says what was there.
@@ -26,11 +21,19 @@ const redactedValue = "[REDACTED]"
 // The redaction tables below are named redact*, not secret*: static analysis treats a variable
 // named for a secret as sensitive data, and these hold patterns, not credentials.
 
-// redactLabel is the part of a label that marks the value after it as a secret: `token`,
-// `GITHUB_TOKEN`, `api_key`, `AWS_SECRET_ACCESS_KEY`, `"password"`. The label must end in the
-// marker, so `input_tokens: 812` and `max_tokens=4096` stay readable.
-const redactLabel = `[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|` +
-	`token|secret|password|passwd|passphrase|authorization|credentials?)`
+// redactLabel ends in a credential marker. Short _PASS names must look like environment
+// variables; _PWD is limited to known password namespaces because it also means working directory.
+const redactPasswordNamespaces = `DB|DATABASE|MYSQL|MARIADB|PG|POSTGRES|POSTGRESQL|REDIS|SMTP`
+
+// Consume dot/hyphen qualifiers so the fast gate can match from the first label boundary.
+const redactPasswordEnv = `(?:[A-Za-z0-9_.-]*?[.-])?(?:(?-i:[A-Z][A-Z0-9_]*_PASS)|(?i:(?:` + redactPasswordNamespaces + `)_PASS|(?:` + redactPasswordNamespaces + `)_PWD))`
+
+// Orca's remote-pairing code (`ORCA_PAIRING_CODE`, `ORCA_REMOTE_PAIRING`) carries a device token
+// for a paired Orca runtime; a bare `pairing:` in prose is no label.
+const redactLabel = `(?:[A-Za-z0-9_.-]*?(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|` +
+	`token|secret|password|passwd|passphrase|authorization|credentials?|remote[_-]?pairing|pairing[_-]?code)|` + redactPasswordEnv + `)`
+
+var redactPasswordEnvName = regexp.MustCompile(`(?i)^(?:` + redactPasswordNamespaces + `)_?PWD$`)
 
 // redactAssignOp is the operator between a label and its value: `=`, `:`, Go's `:=`, and make's
 // `::=`, `:::=`, `?=` and `+=`. The longer ones are tried first: read as `:` and a value,
@@ -213,7 +216,8 @@ const redactBareAfterOp = `[` + redactOpBytes + `]*[^"'` + "`" + `\\\s,{}\[\]` +
 // through unredacted. `secret[_-]?key` and `private[_-]?key` join the alternation for the same
 // reason redactLabel already has them (`--private-key`, `--secret-key`): openssl, ssh-keygen
 // wrappers and KMS/cloud CLIs commonly take a key material flag by that name.
-const redactFlagName = `--?[a-z0-9_-]*(?:password|passwd|passphrase|token|secret|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key)`
+// Orca's `--pairing-code` takes the same credential as its ORCA_PAIRING_CODE.
+const redactFlagName = `--?[a-z0-9_-]*(?:password|passwd|passphrase|token|secret|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|pairing[_-]?code)`
 
 // redactFlag is a redactFlagName and its separator: `--password `, `--token=`, `-api-key `.
 const redactFlag = `(?:^|\s)` + redactFlagName + `(?:=|\s+)`
@@ -306,6 +310,157 @@ func curlRule(expr, replacement string) redactionRule {
 	return r
 }
 
+// Start at a command position, not at a word used as an argument. The leading quote can
+// open a command stored in a JSON string. Simple sudo/env wrappers and executable paths
+// are allowed here, but not a search through arbitrary arguments for a command name.
+const redactCommandStart = `(?:^[ \t]*["']?|[;|&($]|:[ \t]*"|\\(?:r\\)?n)[ \t]*` +
+	`(?:(?:sudo|env)[ \t]+)*(?:[A-Za-z_][A-Za-z0-9_]*=[^ \t\r\n;|&]+[ \t]+)*(?:[A-Za-z0-9_./~-]*/)?`
+
+// redactCommandAfter is the gap after a command's name and the arguments before its flag.
+const redactCommandAfter = redactCommandGap + `(?:` + redactCommandRun + `*?` + redactCommandGap + `)?`
+
+// redactCommandFamilyFlags are the password flags of commands named by a family prefix: MySQL
+// uses an attached -p value, and the OpenLDAP tools take -w attached or not (-W prompts).
+const redactCommandFamilyFlags = `(?:mysql[a-z]*|mariadb(?:-[a-z]+)?)` + redactCommandAfter + `-p` +
+	`|ldap(?:search|add|modify|delete|whoami|compare|modrdn|passwd|exop|vc)` + redactCommandAfter + `-w[ \t]*`
+
+// sshpass reads only its own options. Redis and container-registry login read the separate
+// value forms of their password flags.
+const redactCommandPasswordFlags = `sshpass(?:` + redactCommandGap + `+(?:-[fdP]` + redactCommandGap + `*[^\s-]` + redactCommandArg + `*|-[^\sfdPp]` + redactCommandArg + `*))*` + redactCommandGap + `+-p[ \t]*` +
+	`|redis-cli` + redactCommandAfter + `(?:-a|--pass)[ \t]+` +
+	`|(?:docker|podman|nerdctl)` + redactCommandGap + `+login` + redactCommandAfter + `-p(?:[ \t]+|=)?` +
+	`|(?:zip|unzip)` + redactCommandAfter + `-P[ \t]+` +
+	`|sqlcmd` + redactCommandAfter + `-P[ \t]*`
+
+// redactCommandPromptFlags prompt for the password when given alone, so a word that starts with a
+// dash after one is the next option (`mongosh -p --authenticationDatabase admin`), or rar's `-p-`,
+// which asks for none: it is not a password. rar's -hp also encrypts the archive's headers.
+const redactCommandPromptFlags = `(?:7z[arz]?|7zz|rar|unrar)` + redactCommandAfter + `-h?p` +
+	`|(?:mongosh|mongo)` + redactCommandAfter + `-p[ \t]+`
+
+// redactSMBUserFlag is smbclient's user flag, whose value is user%password.
+const redactSMBUserFlag = `smbclient` + redactCommandAfter + `(?:-U[ \t]*|--user(?:[ \t]+|=))`
+
+// The ldappasswd flags are its old (-a) and new (-s) passwords, each a pass of its own
+// (redactCommandPasswordPasses).
+const (
+	redactLDAPPasswdOldFlag = `ldappasswd` + redactCommandAfter + `-a[ \t]*`
+	redactLDAPPasswdNewFlag = `ldappasswd` + redactCommandAfter + `-s[ \t]*`
+)
+
+// Follow raw shell line continuations, but don't run across a line break in JSON
+// text. A paired escaped backslash is still a single token, not a line break.
+const redactCommandGap = `(?:[ \t]|\\\r?\n)`
+const redactCommandEscape = `\\[^nr\r\n"']`
+const redactCommandArg = `(?:[^\s;|&"'\\]|` + redactCommandEscape + `)`
+const redactCommandRun = `(?:[^\r\n;|&"'\\]|` + redactCommandEscape + `|"(?:[^"\\\r\n]|\\[^\r\n])*"|'[^'\r\n]*'|\\"|\\\r?\n)`
+
+// redactCommandValue is an unquoted password, and redactCommandPromptValue one after a flag that
+// prompts when alone (redactCommandPromptFlags).
+const (
+	redactCommandValue       = `(?:[^\s"'\\]|` + redactCommandEscape + `)+`
+	redactCommandPromptValue = `(?:[^\s"'\\-]|` + redactCommandEscape + `)` + `(?:[^\s"'\\]|` + redactCommandEscape + `)*`
+)
+
+// The command password needles gate the command password rules, each set holding its pass's
+// command names. A name must stand as a command word, not inside another word (`library`,
+// `gzip`, `mongodb`), so ordinary prose does not reach the rules.
+var (
+	redactCommandFamilyNeedles   = commandNeedles(true, "mysql", "mariadb", "ldap")
+	redactCommandPasswordNeedles = commandNeedles(false, "sshpass", "redis-cli", "docker", "podman", "nerdctl",
+		"zip", "unzip", "7z", "7za", "7zr", "7zz", "rar", "unrar", "mongo", "mongosh", "sqlcmd", "smbclient")
+	redactLDAPPasswdNeedles = commandNeedles(false, "ldappasswd")
+)
+
+// commandNeedles is a set of command names, each found only where redactCommandStart can put a
+// command: at the start of the text or after a blank, a path's `/`, a quote, `;|&($` or an
+// escaped line break, and followed by the gap before its arguments. A name of a family is a
+// prefix, which the rest of a member's name (mysqldump, mariadb-dump, ldapsearch) may follow.
+func commandNeedles(family bool, names ...string) *redactNeedles {
+	set := newRedactNeedles(false, names...)
+	set.precededBy = func(before string) bool {
+		if before == "" {
+			return true
+		}
+		switch before[len(before)-1] {
+		case ' ', '\t', '\n', '\r', '/', '"', '\'', ';', '|', '&', '(', '$':
+			return true
+		case 'n':
+			return strings.HasSuffix(before, `\n`)
+		}
+		return false
+	}
+	set.followedBy = func(rest string) bool {
+		if family {
+			rest = strings.TrimLeft(rest, "abcdefghijklmnopqrstuvwxyz-")
+		}
+		return strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, "\t") ||
+			strings.HasPrefix(rest, "\\\n") || strings.HasPrefix(rest, "\\\r\n")
+	}
+	return set
+}
+
+// redactCommandPasswordPasses are the flags the command password rules redact, a pass of rules
+// each. A pass takes one flag of a command, the first it holds, so ldappasswd's -a and -s, which
+// follow its -w, have passes of their own. The family commands have their own pass for their
+// own needles.
+var redactCommandPasswordPasses = []struct {
+	flags, prompt, user string
+	needles             *redactNeedles
+}{
+	{redactCommandFamilyFlags, "", "", redactCommandFamilyNeedles},
+	{redactCommandPasswordFlags, redactCommandPromptFlags, redactSMBUserFlag, redactCommandPasswordNeedles},
+	{redactLDAPPasswdOldFlag, "", "", redactLDAPPasswdNeedles},
+	{redactLDAPPasswdNewFlag, "", "", redactLDAPPasswdNeedles},
+}
+
+// redactCommandCredentialFlagRules are the rules for the command password flags' values, a pass
+// at a time: one unquoted, one unquoted after a flag that prompts when alone, and one for each way
+// quotedValues opens a quoted one, each of the kind its quote makes it. smbclient's password
+// follows the user and `%`, the user unquoted or in the value's quotes.
+//
+// It is written as struct literals for the reason lazyPattern gives.
+func redactCommandCredentialFlagRules() []redactionRule {
+	var rules []redactionRule
+	for _, pass := range redactCommandPasswordPasses {
+		flags := pass.flags
+		if pass.user != "" {
+			flags += `|` + pass.user + `[^\s%;|&"']*%`
+		}
+		rules = append(rules, redactionRule{
+			expr:        `(?m)(` + redactCommandStart + `(?:` + flags + `))(?P<value>` + redactCommandValue + `)`,
+			replacement: "${1}" + redactedValue, value: valueUnquoted, needles: pass.needles, start: startLine,
+		})
+		if pass.prompt != "" {
+			rules = append(rules, redactionRule{
+				expr:        `(?m)(` + redactCommandStart + `(?:` + pass.prompt + `))(?P<value>` + redactCommandPromptValue + `)`,
+				replacement: "${1}" + redactedValue, value: valueUnquoted, needles: pass.needles, start: startLine,
+			})
+			flags += `|` + pass.prompt
+		}
+		for _, quoted := range quotedValues {
+			opened := `(?:` + flags + `)` + quoted[0]
+			if pass.user != "" {
+				opened += `|` + pass.user + quoted[0] + untilPercent(quoted[1]) + `%`
+			}
+			rules = append(rules, redactionRule{
+				expr:        `(?m)(` + redactCommandStart + `(?:` + opened + `))(?P<value>` + quoted[1] + `)`,
+				replacement: "${1}" + redactedValue, value: quotedValueKind(quoted[0]), needles: pass.needles, start: startLine,
+			})
+		}
+	}
+	return rules
+}
+
+// untilPercent is a quotedValues body that stops before a `%`, and may be empty: the user of
+// smbclient's quoted user%password.
+func untilPercent(body string) string {
+	if !strings.HasPrefix(body, "(?:[^") || !strings.HasSuffix(body, "+") {
+		panic("asymptoteobserve: a quoted body opens with a negated class and repeats: " + body)
+	}
+	return "(?:[^%" + strings.TrimSuffix(strings.TrimPrefix(body, "(?:[^"), "+") + "*"
+}
+
 // shapeRule is a rule for a credential recognized by its own shape (redactionRule.shape).
 func shapeRule(expr, replacement string, needles ...string) redactionRule {
 	r := rule(expr, replacement, nil, needles...)
@@ -325,7 +480,8 @@ func lazyPattern(expr string) func() *regexp.Regexp {
 
 // redactLabelWords are the words every redactLabel match ends in, lower-cased: each marker in its
 // alternation ends in one of them (api_key in "key", client_secret in "secret").
-var redactLabelWords = []string{"key", "secret", "token", "password", "passwd", "passphrase", "authorization", "credential", "credentials"}
+var redactLabelWords = []string{"key", "secret", "token", "password", "passwd", "passphrase", "pass", "pwd", "authorization", "credential", "credentials",
+	"pairing", "pairing_code", "pairing-code", "pairingcode"}
 
 // redactLabelNeedles gate the rules that take a label and redactSeparator. A word that is not
 // followed by a separator (`input_tokens`, `keyboard`) cannot start a match. The rules share the
@@ -355,7 +511,7 @@ var redactQuotedLabelNeedles = func() *redactNeedles {
 }()
 
 // redactFlagWords are the words every redactFlag match ends in, lower-cased.
-var redactFlagWords = []string{"password", "passwd", "passphrase", "token", "secret", "key"}
+var redactFlagWords = []string{"password", "passwd", "passphrase", "token", "secret", "key", "pairing_code", "pairing-code", "pairingcode"}
 
 // redactFlagNeedles gate the flag rules: a flag's name is followed by `=` or whitespace, and is the
 // end of a word that starts with a dash at the start of the text or after whitespace.
@@ -1225,6 +1381,29 @@ var redactionRules = concatRules([]redactionRule{
 	// substitution (`-H "Cookie: $(cat ~/.cookie)"`). Only where a header or key can start (a line,
 	// a quote, curl's -H), so prose that says "cookie:" keeps its sentence.
 	foldedRule(`(?im)((?:^\s*|["']\s*|(?:-H|--header)(?:=|\s+)["']?)(?:set-)?cookie["']?\s*:\s*["']?)([^\n"'\\]+)`, "${1}"+redactedValue, isRedactedValue, "cookie").from(startLine).withValue(valueDoubleQuoted),
+}, redactCommandCredentialFlagRules(), []redactionRule{
+	// The key or shared access signature of an Azure Storage, Service Bus or Event Hubs connection
+	// string: `DefaultEndpointsProtocol=https;AccountName=x;AccountKey=…;EndpointSuffix=…`. The
+	// value runs to the `;` of the next setting. `AccountName` and `SharedAccessKeyName` stay.
+	{
+		expr:        `(?i)(\b[A-Za-z0-9_.-]*?(?:AccountKey|SharedAccessKey)=)(?P<value>[^;\s"'\\]+)`,
+		replacement: "${1}" + redactedValue, value: valueUnquoted, needles: newRedactNeedles(true, "accountkey=", "sharedaccesskey="),
+		start: startLabel,
+	},
+	// A SAS value may start with the scheme followed by a blank. Keep the whole query
+	// together, stopping at the next setting or the surrounding string's boundary.
+	{
+		expr:        `(?i)(\b[A-Za-z0-9_.-]*?SharedAccessSignature=)(?P<value>(?:SharedAccessSignature[ \t]+)?(?:[^;\s"'\\]|\\u0026)+)`,
+		replacement: "${1}" + redactedValue, value: valueUnquoted,
+		needles: newRedactNeedles(true, "sharedaccesssignature="), start: startLabel,
+	},
+	// A Slack incoming webhook or workflow trigger URL: the path after `/services/`, `/workflows/`
+	// or `/triggers/` is the credential that posts to the channel, so all of it goes.
+	foldedRule(`(?i)(hooks\.slack\.com/(?:services|workflows|triggers)/)([A-Za-z0-9_/-]+)`, "${1}"+redactedValue, nil, "hooks.slack.com/").withValue(valueOther),
+	// An Orca remote-pairing link, `orca://pair?code=…`: the code carries a device token for a
+	// paired Orca runtime. Orca also reads it from another parameter's place or the fragment
+	// (`?x=1&code=…`, `#…`), so all of the query and fragment go.
+	foldedRule(`(?i)(orca://pair/?[?#](?:code=)?)(`+redactUnquoted+`)`, "${1}"+redactedValue, nil, "orca://pair").withValue(valueUnquoted),
 	// The password in a URL's userinfo: `postgres://user:pw@host`, `https://x-access-token:t@github.com`,
 	// and with no user name, the way Redis URLs carry a password: `redis://:pw@host`. The word the
 	// scheme ends can hold an `_`, which no scheme does: of `lsv2_sk_mysql://user:pw@host` the scheme
@@ -1241,10 +1420,14 @@ var redactionRules = concatRules([]redactionRule{
 	// characters after them. The key id is replaced with it, as the key id rule below would: where
 	// this rule redacts a secret right after another one, the key id rule has already run.
 	shapeRule(redactAWSPair, "${1}"+redactedValue+"${2}"+redactedValue+"${3}", "AKIA", "ASIA"),
-	shapeRule(`\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`, "${1}"+redactedValue, "AKIA", "ASIA", "ABIA", "ACCA"),    // AWS access key id
-	shapeRule(`\b(gh[pousr]_)[A-Za-z0-9]{30,}`, "${1}"+redactedValue, "ghp_", "gho_", "ghu_", "ghs_", "ghr_"),   // GitHub tokens
-	shapeRule(`\b(github_pat_)[A-Za-z0-9_]{22,}`, "${1}"+redactedValue, "github_pat_"),                          // GitHub fine-grained tokens
-	shapeRule(`\b(glpat-)[A-Za-z0-9_-]{20,}`, "${1}"+redactedValue, "glpat-"),                                   // GitLab
+	shapeRule(`\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b`, "${1}"+redactedValue, "AKIA", "ASIA", "ABIA", "ACCA"),  // AWS access key id
+	shapeRule(`\b(gh[pousr]_)[A-Za-z0-9]{30,}`, "${1}"+redactedValue, "ghp_", "gho_", "ghu_", "ghs_", "ghr_"), // GitHub tokens
+	shapeRule(`\b(github_pat_)[A-Za-z0-9_]{22,}`, "${1}"+redactedValue, "github_pat_"),                        // GitHub fine-grained tokens
+	// GitLab: personal/project/group access, OAuth application secret, deploy, runner authentication
+	// and registration, CI job, pipeline trigger, feed, incoming mail, agent, SCIM and feature-flag
+	// client tokens, each prefix GitLab's own (doc/security/tokens).
+	shapeRule(`\b(gl(?:pat|oas|dt|rtr?|cbt|ptt|ft|imt|agent|soat|ffct)-)[A-Za-z0-9_-]{20,}`, "${1}"+redactedValue,
+		"glpat-", "gloas-", "gldt-", "glrt-", "glrtr-", "glcbt-", "glptt-", "glft-", "glimt-", "glagent-", "glsoat-", "glffct-"),
 	shapeRule(`\b(xox[abeposr]-|xapp-)[A-Za-z0-9-]{10,}`, "${1}"+redactedValue, "xox", "xapp-"),                 // Slack, with xoxe- refresh and xapp- app-level tokens
 	shapeRule(`\b([rs]k_(?:live|test)_)[A-Za-z0-9]{16,}`, "${1}"+redactedValue, "k_live_", "k_test_").before(1), // Stripe
 	shapeRule(`\b(whsec_)[A-Za-z0-9]{32,}`, "${1}"+redactedValue, "whsec_"),                                     // Stripe webhook signing secret: Stripe's alphanumeric shape only, not other services' base64 whsec_ (Svix)
@@ -2072,6 +2255,9 @@ var redactSecretFlagPattern = lazyPattern(`(?i)^` + redactFlagName + `$`)
 // name that runs one into the words before it (`PGPASSWORD`, `githubtoken`) is marked by how it
 // ends. `author`, `keyboard` and `PWD` are not secrets.
 func secretKeyName(key string) (secret, onlyTokens bool) {
+	if len(key) >= 5 && strings.EqualFold(key[len(key)-3:], "pwd") && redactPasswordEnvName.MatchString(key) {
+		return true, false
+	}
 	// The lower-cased name is built in a buffer on the stack: this runs for every field of every
 	// map SanitizeMap sees, and a heap-allocated builder was most of its cost on short names.
 	var buf [64]byte
@@ -2148,7 +2334,7 @@ func isLowerOrDigit(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c 
 func isUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
 
 // redactKeyWords are the words of a field name that make it a credential's, with "tokens", which
-// secretKeyName reports apart. "pwd" is not one: PWD is the working directory.
+// secretKeyName reports apart. The ambiguous PWD suffix is checked separately.
 var redactKeyWords = []string{
 	"password", "passwords", "passwd", "pass", "passphrase", "secret", "secrets", "token", "key", "keys", "apikey",
 	"accesskey", "secretkey", "privatekey", "auth", "authorization", "credential", "credentials", "cookie",
@@ -2160,7 +2346,7 @@ var tokenCountWords = []string{"count", "counts", "usage"}
 // redactKeySuffixes mark a field name that runs a credential's word into the words before it.
 var redactKeySuffixes = []string{
 	"password", "passwd", "passphrase", "secret", "token", "apikey", "accesskey", "secretkey",
-	"privatekey", "authorization", "credential", "credentials", "cookie",
+	"privatekey", "authorization", "credential", "credentials", "cookie", "pairingcode", "remotepairing",
 }
 
 // TruncateUTF8 cuts value to at most limit bytes, backing up to the start of a character so a
@@ -2179,7 +2365,7 @@ func TruncateUTF8(value string, limit int) string {
 }
 
 // TruncateString cuts value to at most limit bytes on a character boundary, marking the cut
-// when limit leaves room for the marker.
+// when limit leaves room for the marker (truncatedMark).
 func TruncateString(value string, limit int) string {
 	if len(value) <= limit {
 		return value
@@ -2187,8 +2373,11 @@ func TruncateString(value string, limit int) string {
 	if limit < 32 {
 		return TruncateUTF8(value, limit)
 	}
-	return TruncateUTF8(value, limit-15) + "...[truncated]"
+	return TruncateUTF8(value, limit-15) + truncatedMark
 }
+
+// truncatedMark ends a string TruncateString cut.
+const truncatedMark = "...[truncated]"
 
 // CleanString redacts before it truncates, so a cut can never leave part of a secret behind.
 // Redaction reads only a window past the limit, which keeps a multi-megabyte command output as
@@ -2198,6 +2387,12 @@ func CleanString(value string, limit int, redactSecrets bool) string {
 		return TruncateString(value, limit)
 	}
 	return TruncateString(redactBeforeCut(value, limit), limit)
+}
+
+// Cleaned reports a value CleanString changed on its way to a line: it holds a redaction, or ends
+// with the mark of a cut. What it held cannot be read back from it.
+func Cleaned(value string) bool {
+	return strings.Contains(value, redactedValue) || strings.HasSuffix(value, truncatedMark)
 }
 
 // redactBeforeCut redacts value as far as a cut at limit needs: the whole of it, or a window past
@@ -2238,7 +2433,7 @@ func redactBeforeCut(value string, limit int) string {
 func SanitizeMap(input map[string]interface{}, opts PrivacyOptions) map[string]interface{} {
 	limit := opts.StringLimit
 	if limit <= 0 {
-		limit = DefaultStringLimit
+		limit = contentField.limit()
 	}
 	out := make(map[string]interface{}, len(input))
 	for key, value := range input {
@@ -2315,10 +2510,10 @@ type CleanedValue struct {
 // variable names under `env_keys` keeps them; the producer must already have applied IsSecretField
 // and IsSecretFlag to every key and argument list that comes from data rather than from its own
 // types, as the endpoint inventory does for the MCP server definitions it captures. limit <= 0
-// uses DefaultStringLimit.
+// uses the content limit (DefaultStringLimit).
 func CleanValue(v interface{}, limit int) CleanedValue {
 	if limit <= 0 {
-		limit = DefaultStringLimit
+		limit = contentField.limit()
 	}
 	return CleanedValue{value: cleanAll(v, limit)}
 }
@@ -2463,7 +2658,7 @@ func redactedItem(value interface{}, opts PrivacyOptions) interface{} {
 func SanitizeSlice(input []interface{}, opts PrivacyOptions) []interface{} {
 	limit := opts.StringLimit
 	if limit <= 0 {
-		limit = DefaultStringLimit
+		limit = contentField.limit()
 	}
 	out := make([]interface{}, len(input))
 	for index, value := range input {
@@ -2535,10 +2730,14 @@ type EventSanitizeOptions struct {
 	// RedactSecrets replaces credentials in every sanitized string. The collector exporter makes it
 	// configurable (redact_secrets); every other writer redacts.
 	RedactSecrets bool
-	// GenAIOutputLimit, when positive, is the string limit for gen_ai.output in place of the
-	// raw-attribute limit the rest of gen_ai keeps. The exporter raises it for a browser chat answer,
+	// GenAIOutputLimit, when positive, is the string limit for gen_ai.output.messages in place of
+	// the content limit fieldLimits gives it. The exporter raises it for a browser chat answer,
 	// which is what that event is about.
 	GenAIOutputLimit int
+	// Excerpts, when set, keeps in the content marker the excerpts of what the cut of prompt.text,
+	// the tool result, the tool description and command.output removed that the active rules
+	// would match on.
+	Excerpts *Excerpter
 }
 
 // SanitizeEvent is SanitizeEventWith with secret redaction on and the default limits, which is what
@@ -2548,61 +2747,67 @@ func SanitizeEvent(event Event, maxBytes int) Event {
 }
 
 // SanitizeEventWith caps and redacts an event's strings for the runtime log and sets field_truncated
-// when the result would still not fit in maxBytes.
+// when the result would still not fit in maxBytes. Each string is cut at its field's class limit
+// (fieldLimits, limits.go).
 func SanitizeEventWith(event Event, maxBytes int, opts EventSanitizeOptions) Event {
 	redact := opts.RedactSecrets
-	event.Message = CleanString(event.Message, DefaultStringLimit, redact)
+	cut := opts.Excerpts.Cut(&event)
+	boundIdentifiers(&event)
+	content, identifier := contentField.limit(), identifierField.limit()
+	event.Message = CleanString(event.Message, content, redact)
 	if event.Tool != nil {
-		event.Tool.Command = CleanString(event.Tool.Command, DefaultStringLimit, redact)
-		event.Tool.Path = TruncateString(event.Tool.Path, DefaultRawStringLimit)
+		event.Tool.Command = CleanString(event.Tool.Command, content, redact)
+		event.Tool.Path = toolPath(event.Tool.Path, redact)
+		event.Tool.Argument = CleanString(event.Tool.Argument, content, redact)
 	}
 	if event.Command != nil {
-		event.Command.Command = CleanString(event.Command.Command, DefaultStringLimit, redact)
-		event.Command.Output = CleanString(event.Command.Output, DefaultStringLimit, redact)
+		event.Command.Command = CleanString(event.Command.Command, content, redact)
+		event.Command.Output = CleanString(event.Command.Output, content, redact)
 	}
-	// Retained content the writers have always emitted but this function never
-	// saw, because the struct did not declare the fields. A diff or a block of
-	// command output is exactly the kind of text that carries a credential, so
-	// these get the same limit and the same secret redaction as prompt.text
-	// rather than a weaker one.
 	if event.File != nil {
-		event.File.Diff = CleanString(event.File.Diff, DefaultStringLimit, redact)
+		event.File.Diff = CleanString(event.File.Diff, content, redact)
 	}
 	if event.Approval != nil {
-		event.Approval.Reason = CleanString(event.Approval.Reason, DefaultStringLimit, redact)
+		event.Approval.Reason = CleanString(event.Approval.Reason, content, redact)
 	}
 	if event.Policy != nil {
-		event.Policy.Reason = CleanString(event.Policy.Reason, DefaultStringLimit, redact)
+		event.Policy.Reason = CleanString(event.Policy.Reason, content, redact)
 	}
 	if event.Prompt != nil {
-		event.Prompt.Text = CleanString(event.Prompt.Text, DefaultStringLimit, redact)
+		event.Prompt.Text = CleanString(event.Prompt.Text, content, redact)
+	}
+	if event.Meeting != nil {
+		event.Meeting = sanitizeMeeting(event.Meeting, redact)
 	}
 	// The run, vcs and top-level model, repository and branch strings come from the environment, a
 	// runtime's attributes or the repository's own refs (a pull request names its branch), so they
-	// get the raw-attribute limit and secret redaction too.
-	metadata := PrivacyOptions{RedactSecrets: redact, StringLimit: DefaultRawStringLimit}
-	event.Run = SanitizeRun(event.Run, metadata)
-	event.VCS = SanitizeVCS(event.VCS, metadata)
-	event.Model = CleanString(event.Model, DefaultRawStringLimit, redact)
-	event.Repository = CleanString(event.Repository, DefaultRawStringLimit, redact)
-	event.Branch = CleanString(event.Branch, DefaultRawStringLimit, redact)
-	if event.MCP != nil {
-		event.MCP = SanitizeMCP(event.MCP, metadata)
-	}
+	// are redacted as well as cut.
+	event.Run = SanitizeRun(event.Run, redact)
+	event.VCS = SanitizeVCS(event.VCS, redact)
+	event.Model = CleanString(event.Model, identifier, redact)
+	event.Repository = CleanString(event.Repository, identifier, redact)
+	event.Branch = CleanString(event.Branch, identifier, redact)
+	event.MCP = SanitizeMCP(event.MCP, redact)
+	sanitizeProtocolBlocks(&event, redact)
 	if event.SystemContext != nil {
-		event.SystemContext = sanitizeSystemContext(event.SystemContext, metadata)
+		event.SystemContext = sanitizeSystemContext(event.SystemContext, redact)
 	}
 	if event.GenAI != nil {
-		output := event.GenAI.Output
-		event.GenAI = SanitizeGenAI(event.GenAI, metadata)
-		if opts.GenAIOutputLimit > 0 && output != nil {
-			answer := PrivacyOptions{RedactSecrets: redact, StringLimit: opts.GenAIOutputLimit}
-			event.GenAI.Output = SanitizeGenAI(&GenAIInfo{Output: output}, answer).Output
+		outputLimit := content
+		if opts.GenAIOutputLimit > 0 {
+			outputLimit = opts.GenAIOutputLimit
 		}
+		event.GenAI = sanitizeGenAI(event.GenAI, redact, outputLimit)
 	}
 	if event.Raw != nil {
-		event.Raw = SanitizeMap(event.Raw, metadata)
+		event.Raw = SanitizeMap(event.Raw, PrivacyOptions{RedactSecrets: redact, StringLimit: content})
 	}
+	if event.Content != nil && len(event.Content.Excerpts) > 0 {
+		content := *event.Content
+		cleanExcerpts(&content, redact)
+		event.Content = &content
+	}
+	opts.Excerpts.Excerpt(&event, cut, redact)
 	// Marshaling the event only to measure it was a third of SanitizeEvent's cost. A bound on its
 	// size decides most events without it; a marshal that fails leaves Truncated as it was.
 	if n, ok := jsonSizeBound(&event, maxBytes); !ok || n > maxBytes {
@@ -2611,4 +2816,79 @@ func SanitizeEventWith(event Event, maxBytes int, opts EventSanitizeOptions) Eve
 		}
 	}
 	return event
+}
+
+// boundIdentifiers caps the identifiers SanitizeEventWith does not clean as text: who reported the
+// event and through what, the session and prompt it belongs to, and the tool and file it names.
+// They come from a client, a runtime or a model's reply, so they can be any length, and
+// FitEventLine keeps the blocks holding them whole: one unbounded identifier would leave its event
+// unwritable. They are cut to the identifier limit, as gen_ai's and mcp's identifiers are, and
+// never redacted, since rules and readers match them exactly. A writer names the event's action
+// before this (PrepareEventForWrite), from the identifiers whole.
+func boundIdentifiers(event *Event) {
+	limit := identifierField.limit()
+	cut := func(s *string) { *s = TruncateString(*s, limit) }
+	cut(&event.User.Name)
+	cut(&event.User.UID)
+	cut(&event.Harness.Name)
+	cut(&event.Harness.Version)
+	if event.Client != nil {
+		cut(&event.Client.Address)
+	}
+	if event.Session != nil {
+		cut(&event.Session.ID)
+	}
+	if event.Prompt != nil {
+		cut(&event.Prompt.ID)
+		cut(&event.Prompt.MessageID)
+	}
+	if event.Tool != nil {
+		cut(&event.Tool.Name)
+	}
+	if event.File != nil {
+		cut(&event.File.Path)
+	}
+}
+
+// toolPath caps a tool's target. A URL (a fetch tool's) is redacted as a command line is, since
+// its userinfo and query carry credentials (https://user:<token>@host/?access_token=…) that were
+// written as they came, Metadata-only included. A file path is kept as written: rules match
+// paths exactly, and a path is not where a credential's value goes.
+func sanitizeProtocolBlocks(event *Event, redact bool) {
+	clean := func(s string) string { return CleanString(s, identifierField.limit(), redact) }
+	if event.Error != nil {
+		event.Error.Type = clean(event.Error.Type)
+	}
+	if event.JSONRPC != nil {
+		if event.JSONRPC.Request != nil {
+			event.JSONRPC.Request.ID = clean(event.JSONRPC.Request.ID)
+		}
+		if event.JSONRPC.Protocol != nil {
+			event.JSONRPC.Protocol.Version = clean(event.JSONRPC.Protocol.Version)
+		}
+	}
+	if event.Network != nil {
+		event.Network.Transport = clean(event.Network.Transport)
+		if event.Network.Protocol != nil {
+			event.Network.Protocol.Name = clean(event.Network.Protocol.Name)
+			event.Network.Protocol.Version = clean(event.Network.Protocol.Version)
+		}
+	}
+	if event.RPC != nil && event.RPC.Response != nil {
+		event.RPC.Response.StatusCode = clean(event.RPC.Response.StatusCode)
+	}
+	if event.Server != nil {
+		event.Server.Address = clean(event.Server.Address)
+	}
+	if event.Turn != nil {
+		event.Turn.Status = clean(event.Turn.Status)
+	}
+}
+
+func toolPath(p string, redact bool) string {
+	// Only something with a scheme can be a URL; a file path is not parsed.
+	if redact && strings.Contains(p, "://") && IngestedContentTarget(p) {
+		return CleanString(p, identifierField.limit(), true)
+	}
+	return TruncateString(p, identifierField.limit())
 }

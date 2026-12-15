@@ -113,6 +113,40 @@ func TestListenAndServeAnnouncesOnlyAfterThePortIsBound(t *testing.T) {
 	}
 }
 
+// Two `--addr 127.0.0.1:0` launches must not share a cookie, or opening the second locks the
+// first one's tab out.
+func TestListenAndServeNamesTheCookieAfterTheBoundPort(t *testing.T) {
+	token, err := NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := make(chan net.Addr, 1)
+	go func() {
+		// The server keeps serving until the test binary exits.
+		_ = ListenAndServe(Options{
+			Addr: "127.0.0.1:0", UserMode: true, LogPath: lensFixture(t), Token: token,
+			Ready: func(addr net.Addr) error { bound <- addr; return nil },
+		})
+	}()
+	var addr net.Addr
+	select {
+	case addr = <-bound:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Ready was not called after the port bound")
+	}
+	resp, _ := get(t, noRedirectClient(nil), LaunchURL(addr.String(), token, "/"))
+	want := CookieName(addr.String())
+	if want == CookieName("127.0.0.1:0") {
+		t.Fatalf("bound address %s names the same cookie as port 0", addr)
+	}
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == want {
+			return
+		}
+	}
+	t.Fatalf("launch URL set cookies %v, want %s", resp.Cookies(), want)
+}
+
 func TestDashboardRefusesRequestsWithoutTheLaunchSecret(t *testing.T) {
 	srv, token := accessServer(t)
 	client := noRedirectClient(nil)
@@ -192,8 +226,18 @@ func TestLaunchURLSetsTheCookieAndRedirectsWithoutTheToken(t *testing.T) {
 			cookie = c
 		}
 	}
-	if cookie == nil || cookie.Value != token || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" {
+	if cookie == nil || cookie.Value != token || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge != cookieMaxAge {
 		t.Fatalf("cookie = %+v", cookie)
+	}
+	// Each launch names its own cookie, so it expires instead of piling up on 127.0.0.1, and every
+	// request that carries it keeps it alive.
+	resp, _ = get(t, client, srv.URL+"/api/events")
+	refreshed := false
+	for _, c := range resp.Cookies() {
+		refreshed = refreshed || (c.Name == CookieName(accessTestAddr) && c.Value == token && c.MaxAge == cookieMaxAge)
+	}
+	if !refreshed {
+		t.Fatalf("a request with the cookie set %v", resp.Cookies())
 	}
 
 	// With the cookie: the session page, its lens data and the lens frame all load.

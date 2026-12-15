@@ -23,8 +23,20 @@ type Field struct {
 // CEL env — so fields cel-go does not expose (e.g. interface{} or map[string]interface{}
 // payloads) are excluded by construction, and each field's Type is its real CEL type.
 func EventFields() []Field {
+	return eventFields(false)
+}
+
+// EventFieldsWithElements is EventFields with, for each field that is a list of objects, the
+// fields of its entries, named <list>[].<field> (command.parsed_commands[].name): what an
+// expression reads of an entry it ranges over (e.command.parsed_commands.exists(c, c.name ==
+// "rm")) or indexes. Each has the CEL type the entry's field has.
+func EventFieldsWithElements() []Field {
+	return eventFields(true)
+}
+
+func eventFields(elements bool) []Field {
 	var candidates []Field
-	walkFields(reflect.TypeOf(asymptoteobserve.Event{}), "", map[reflect.Type]bool{}, &candidates)
+	walkFields(reflect.TypeOf(asymptoteobserve.Event{}), "", elements, map[reflect.Type]bool{}, &candidates)
 
 	env, err := Env()
 	if err != nil {
@@ -35,7 +47,8 @@ func EventFields() []Field {
 
 	fields := make([]Field, 0, len(candidates))
 	for _, c := range candidates {
-		ast, iss := env.Compile("e." + c.Path)
+		// An entry's field is typed as the first entry's.
+		ast, iss := env.Compile("e." + strings.ReplaceAll(c.Path, "[]", "[0]"))
 		if iss != nil && iss.Err() != nil {
 			continue // not addressable in CEL (e.g. dyn/interface payload)
 		}
@@ -45,7 +58,7 @@ func EventFields() []Field {
 	return fields
 }
 
-func walkFields(t reflect.Type, prefix string, seen map[reflect.Type]bool, out *[]Field) {
+func walkFields(t reflect.Type, prefix string, elements bool, seen map[reflect.Type]bool, out *[]Field) {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -76,10 +89,19 @@ func walkFields(t reflect.Type, prefix string, seen map[reflect.Type]bool, out *
 			ft = ft.Elem()
 		}
 		if ft.Kind() == reflect.Struct && !isLeafStruct(ft) {
-			walkFields(ft, path, seen, out)
+			walkFields(ft, path, elements, seen, out)
 			continue
 		}
 		*out = append(*out, Field{Path: path, Type: celTypeName(ft)})
+		if elements && ft.Kind() == reflect.Slice {
+			et := ft.Elem()
+			for et.Kind() == reflect.Pointer {
+				et = et.Elem()
+			}
+			if et.Kind() == reflect.Struct && !isLeafStruct(et) {
+				walkFields(et, path+"[]", elements, seen, out)
+			}
+		}
 	}
 }
 
@@ -204,11 +226,23 @@ var derivedFieldDocs = map[string]string{
 		"  `e.command.parsed_commands` then lists the commands before that point only, so a rule\n" +
 		"  that concludes something from a command's absence asks this first.",
 	ToolResultTextPath: "`gen_ai.tool.call.result` as text, only on read-type tool\n" +
-		"  results (`file.read`, `mcp.tool_invoked`, MCP-named tools, web fetch/search tools, a\n" +
-		"  `tool.path` that is an http(s) URL) whose content was retained. String leaves of an\n" +
+		"  results (`file.read`, `mcp.tool_invoked`, MCP-named tools, web fetch/search tools, MCP\n" +
+		"  resource tools (`read_mcp_resource`, `list_mcp_resources`, `list_mcp_resource_templates`,\n" +
+		"  `ReadMcpResourceTool`, `ListMcpResourcesTool`),\n" +
+		"  the language-server tool `LSP`, skill loaders (`skill`, `read_skill`), a `tool.path` that is an http(s) URL) whose content was\n" +
+		"  retained. String leaves of an\n" +
 		"  object or list result are joined one per line;\n" +
 		"  content blocks in a list contribute their text without metadata or encoded bytes.\n" +
 		fmt.Sprintf("  Capped at %d bytes and secret-redacted like other retained text; empty otherwise.", ToolResultTextLimit),
+	ToolCallArgumentsTextPath: "`gen_ai.tool.call.arguments` as text, only on an event that names\n" +
+		"  the MCP tool it calls (`mcp.server` or `mcp.tool`) and whose content was retained: the\n" +
+		"  events a rule on `mcp.server` and `mcp.tool` reads, so a rule on both fires as often.\n" +
+		"  The JSON text a runtime wrote and the object a hook kept read alike: decoded and encoded\n" +
+		"  again compactly, keys sorted, without HTML escaping; text that is not JSON as is.\n" +
+		fmt.Sprintf("  Each string value is capped at %d bytes and secret-redacted, so padding hides no member;\n", ToolCallArgumentsValueLimit) +
+		fmt.Sprintf("  the whole is capped at %d bytes. Empty otherwise, and on an event too large to write\n", ToolCallArgumentsTextLimit) +
+		"  whole, which holds its arguments back and sets `field_truncated`: a rule that must not\n" +
+		"  miss a call's arguments also matches an MCP call with `field_truncated` set.",
 	SystemInstructionsTextPath: "`gen_ai.system_instructions` as text: the `content` of each\n" +
 		"  `text` part, one per line (a bare string as is), when content was retained. These are\n" +
 		"  runtime-provided instructions such as a skill index, never operator prompt text.\n" +
@@ -245,6 +279,11 @@ var parsedCommandFieldDocs = map[string]string{
 	"socket_redirects": "Its redirections to or from bash's `/dev/tcp/host/port` and " +
 		"`/dev/udp/host/port`, also through a descriptor an earlier `exec` opened; `op` is `write`, " +
 		"`read` or `readwrite`.",
+	"package_installs": "The packages it asks a package manager to install by name, each `{ecosystem, " +
+		"spec, name, version, source, registry}`: npm, pnpm, yarn and bun adding a package, pip, uv, poetry " +
+		"and pipx installing one, `cargo add`/`install`, `go get`/`install`. `ecosystem` is `npm`, `pypi`, " +
+		"`cargo` or `golang`; `source` is `registry`, `git`, `url` or `path`; `registry` is the registry or " +
+		"index the command names. An install from a manifest or lockfile names none.",
 	"pipeline": "Identifies the command's pipeline: the stages of one pipeline share it.",
 	"stage":    "The command's 0-based position in its pipeline.",
 	"earlier_stages": "The indexes, in this list, of the commands at earlier stages of its pipeline. A " +

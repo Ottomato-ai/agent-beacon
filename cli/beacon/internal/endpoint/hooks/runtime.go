@@ -2,11 +2,13 @@ package hooks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/embedded"
 	endpointconfig "github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/config"
@@ -37,7 +39,7 @@ type hookRuntime struct {
 
 func installRuntimeHooks(runtime hookRuntime, opts RuntimeOptions) (runtimeStatus, error) {
 	if !embedded.HasEmbeddedBinary() {
-		return runtimeStatus{}, fmt.Errorf("no hooks binary embedded")
+		return runtimeStatus{}, fmt.Errorf("no hooks binary embedded; run make build-hooks-current")
 	}
 	if err := embedded.ValidateArchitecture(); err != nil {
 		return runtimeStatus{}, fmt.Errorf("embedded hooks binary is not usable on this host: %w", err)
@@ -160,6 +162,39 @@ func endpointCommandPrefix(platform, binaryPath, logPath, configPath string) str
 	return strings.Join(args, " ")
 }
 
+// cmdExeCommandPrefix builds a hook command for a runtime that uses cmd.exe on Windows and a
+// POSIX shell elsewhere.
+//
+// Double quotes are what cmd.exe reads, and a Windows path cannot contain one -- `"` is an illegal
+// filename character -- so there is nothing to escape. The one case this does not cover is stated
+// rather than hidden: cmd.exe still expands `%VAR%` inside double quotes, so a Beacon install
+// under a directory whose name contains a percent sign would have that fragment substituted away.
+// There is no command-line escape for it, and the alternative -- leaving the path unquoted --
+// fails on the far more common space.
+func cmdExeCommandPrefix(platform, binaryPath, logPath, configPath string) string {
+	if runtime.GOOS != "windows" {
+		return endpointCommandPrefix(platform, binaryPath, logPath, configPath)
+	}
+	return windowsCmdCommandPrefix(platform, binaryPath, logPath, configPath)
+}
+
+// windowsCmdCommandPrefix is the OS-independent half of cmdExeCommandPrefix so cmd.exe quoting can
+// be tested on every platform.
+func windowsCmdCommandPrefix(platform, binaryPath, logPath, configPath string) string {
+	args := []string{windowsCmdQuote(binaryPath), "--platform", platform}
+	if logPath != "" {
+		args = append(args, "--log", windowsCmdQuote(logPath))
+	}
+	if configPath != "" {
+		args = append(args, "--config", windowsCmdQuote(configPath))
+	}
+	return strings.Join(args, " ")
+}
+
+func windowsCmdQuote(value string) string {
+	return `"` + value + `"`
+}
+
 // hookCommandQuote quotes one value for the shell that will parse this command.
 //
 // Single quotes, on every platform. In a POSIX shell they are fully literal, which is what a Windows
@@ -169,9 +204,8 @@ func endpointCommandPrefix(platform, binaryPath, logPath, configPath string) str
 // is what makes them the right choice there too.
 //
 // The cost is stated rather than hidden: this is not valid quoting in cmd.exe, and in PowerShell a
-// quoted string in command position is an expression rather than a command. A Windows runtime that
-// invokes hooks through either would need a different form -- so if one turns up, this is the function
-// that grows a per-runtime branch, and the detection side already accepts both spellings.
+// quoted string in command position is an expression rather than a command. Runtimes that invoke
+// hooks through cmd.exe use cmdExeCommandPrefix instead; the detection side accepts both spellings.
 func hookCommandQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
@@ -222,8 +256,27 @@ func writeEndpointHookBinary(userMode bool) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return "", err
 	}
-	_ = os.Remove(path)
-	return path, os.WriteFile(path, embedded.HooksBinary, 0755)
+	return path, replaceHookBinary(path)
+}
+
+// replaceHookBinary writes the embedded hooks binary to path, replacing what is there. Windows will
+// not delete or overwrite an executable a hook is running at that moment, which a system install's
+// binary is likely to be (Codex runs the managed hooks for every account), but it will rename one:
+// so a binary that cannot be removed is moved aside under a name of its own, and copies an earlier
+// replace moved aside are removed once nothing runs them.
+func replaceHookBinary(path string) error {
+	if old, _ := filepath.Glob(path + ".old-*"); len(old) > 0 {
+		for _, stale := range old {
+			_ = os.Remove(stale)
+		}
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		aside := fmt.Sprintf("%s.old-%d", path, time.Now().UnixNano())
+		if renameErr := os.Rename(path, aside); renameErr != nil {
+			return fmt.Errorf("replace %s: %w", path, renameErr)
+		}
+	}
+	return os.WriteFile(path, embedded.HooksBinary(), 0755)
 }
 
 func endpointHookBinaryPath(userMode bool) (string, error) {

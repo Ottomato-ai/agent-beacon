@@ -46,21 +46,22 @@ cleanup
 # otherwise; BEACON_SMOKE_BASE replaces the base image.
 #
 # The package manager reads no repository while the test runs: the image already carries the
-# package's one dependency (systemd). dnf refreshes metadata it considers stale (after 48 hours;
-# the image is rebuilt weekly), so the rpm lane disables every repository, which also makes a
-# missing dependency fail at once instead of being downloaded. apt-get never refreshes its lists on
-# install and fetches nothing for a package whose dependencies are installed; its --no-download
-# cannot take a local .deb at all.
+# package's one dependency (systemd), and its build deletes the repository metadata. dnf would
+# download metadata it lacks, so the rpm lane disables every repository, which also makes a missing
+# dependency fail at once instead of being downloaded. apt-get never refreshes its lists on install,
+# so with none a missing dependency fails at once there too, reported as "held broken packages";
+# its --no-download cannot take a local .deb at all.
 case "$FORMAT" in
   deb) PKGMGR_INSTALL="apt-get install -y -qq /var/tmp/beacon.deb" ;;
   rpm) PKGMGR_INSTALL="dnf install -y -q --disablerepo='*' /var/tmp/beacon.rpm" ;;
   *) echo "unsupported format $FORMAT" >&2; exit 1 ;;
 esac
-IMAGE="$(sh "$ROOT_DIR/packaging/linux/smoke/image.sh" "package-$FORMAT")"
+# The image is for the architecture of the package, which it installs natively.
+IMAGE="$(BEACON_SMOKE_PLATFORM="linux/$ARCH" sh "$ROOT_DIR/packaging/linux/smoke/image.sh" "package-$FORMAT")"
 echo "image: $IMAGE ($ARCH, $FORMAT)"
 
 echo "starting systemd container"
-docker run -d --name "$CONTAINER" --privileged --cgroupns=host \
+docker run -d --name "$CONTAINER" --platform "linux/$ARCH" --privileged --cgroupns=host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock \
   "$IMAGE" >/dev/null
 
@@ -375,6 +376,24 @@ done
 }
 echo "ok: OTLP events are recorded under the account that sent them ($attributed)"
 
+# Chrome and all browser policies stay inside the disposable container. The runner
+# supplies Chrome stable so the smoke images need only its shared libraries.
+netd_phase() {
+  docker exec "$CONTAINER" sh /var/tmp/smoke-netd.sh "$1" "$SMOKE_USER" || {
+    docker exec "$CONTAINER" journalctl -u beacon-netd.service --no-pager -n 40 >&2 || true
+    docker exec "$CONTAINER" cat /var/tmp/smoke-sites.log >&2 || true
+    exit 1
+  }
+}
+docker exec "$CONTAINER" test -x /opt/beacon/bin/beacon-netd
+if [ -n "${BEACON_SMOKE_SITES:-}" ]; then
+  docker exec "$CONTAINER" mkdir -p /opt/google
+  docker cp /opt/google/chrome "$CONTAINER":/opt/google/
+  docker cp "$BEACON_SMOKE_SITES" "$CONTAINER":/var/tmp/smoke-sites
+  docker cp "$ROOT_DIR/packaging/linux/smoke-netd.sh" "$CONTAINER":/var/tmp/
+  netd_phase enable
+fi
+
 # Reinstalling the same package is an upgrade as far as both package managers are concerned, and it
 # is the exact sequence `beacon endpoint update --apply` performs. It is worth its own assertion
 # because the old package's pre-removal script runs during an upgrade -- and on rpm it runs *after*
@@ -397,6 +416,27 @@ mode="$(docker exec "$CONTAINER" cat /etc/beacon/endpoint/config.json | python3 
 [ "$mode" = restricted ] || { echo "an upgrade changed log_access to '$mode'" >&2; exit 1; }
 echo "ok: upgrade left the service running and the config in place"
 
+if [ -n "${BEACON_SMOKE_SITES:-}" ]; then
+  netd_phase upgraded
+  uid="$(docker exec "$CONTAINER" id -u "$SMOKE_USER")"
+  docker exec "$CONTAINER" cat "$LOG" | python3 -c '
+import json, sys
+wanted = {"linux-claude": "claude_web", "linux-chatgpt": "chatgpt_web"}
+events = {sid: [] for sid in wanted}
+for line in sys.stdin:
+    e = json.loads(line)
+    sid = (e.get("session") or {}).get("id")
+    if sid not in wanted:
+        continue
+    assert str(e["user"]["uid"]) == sys.argv[1], e
+    assert e["harness"]["name"] == wanted[sid] and e["harness"]["collection_method"] == "proxy", e
+    events[sid].append(e["event"]["action"])
+for sid, actions in events.items():
+    assert actions == ["prompt.submitted", "agent.message"], (sid,actions)
+' "$uid"
+  netd_phase disable
+fi
+
 # Removal must stop the service while the binaries it points at still exist, and must not destroy
 # collected telemetry.
 case "$FORMAT" in
@@ -406,6 +446,9 @@ esac
 after="$(docker exec "$CONTAINER" systemctl is-active beacon-collector.service 2>/dev/null || true)"
 [ "$after" != active ] || { echo "collector still active after package removal" >&2; exit 1; }
 echo "ok: removal stopped the service"
+if [ -n "${BEACON_SMOKE_SITES:-}" ]; then
+  netd_phase removed
+fi
 
 if ! docker exec "$CONTAINER" test -f /etc/beacon/endpoint/config.json; then
   echo "removal deleted the config; only a purge should do that" >&2
